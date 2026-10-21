@@ -1,0 +1,81 @@
+"""產生模擬的 stream 錄製檔，用來在沒有鍵盤的環境測試分析流程。
+
+模擬的手指：V/B 交替，每下按壓深度與抬起高度都有隨機變化，
+後段會疲勞（抬起高度變小），會讓 RT 放開靈敏度太大的設定開始漏打。
+"""
+
+from __future__ import annotations
+
+from datetime import datetime
+
+import numpy as np
+
+from . import DEFAULT_MM_PER_UNIT
+from .recording import KEYS, Recording
+from .rt_model import Setting, simulate
+
+
+def _key_curve(t, hits, rng, lift_mu, T):
+    """單鍵的深度曲線：在每個 hit 附近壓到底，兩下之間抬起。"""
+    n = len(hits)
+    peaks = np.clip(rng.normal(1.9, 0.3, n), 0.9, 3.9)
+    lifts = np.maximum(0.05, rng.normal(lift_mu, 0.15))
+    kt, kd = [hits[0] - 0.3], [0.0]
+    for j, h in enumerate(hits):
+        if j > 0:
+            kt.append((hits[j - 1] + h) / 2 + 0.1 * T)
+            kd.append(max(0.0, peaks[j - 1] - lifts[j]))
+        kt.append(h + 0.35 * T)
+        kd.append(peaks[j])
+    kt.append(hits[-1] + 0.4)
+    kd.append(0.0)
+    kt, kd = np.array(kt), np.array(kd)
+    # 關鍵點之間用餘弦平滑插值
+    idx = np.clip(np.searchsorted(kt, t) - 1, 0, len(kt) - 2)
+    u = np.clip((t - kt[idx]) / (kt[idx + 1] - kt[idx]), 0, 1)
+    w = 0.5 - 0.5 * np.cos(np.pi * u)
+    return kd[idx] + (kd[idx + 1] - kd[idx]) * w
+
+
+def make_mock(bpm: float = 220, seconds: float = 20, seed: int = 1,
+              true_setting: Setting = Setting(0.8, 0.2, 0.2, False),
+              jitter_ms: float = 6.0, latency_ms: float = 30.0,
+              fatigue: bool = True, fs: float = 1000.0) -> Recording:
+    rng = np.random.default_rng(seed)
+    T = 60 / bpm / 4
+    beat0 = 8 * 60 / bpm
+    total = beat0 + seconds
+    n_hits = int(seconds / T)
+    slots = beat0 + latency_ms / 1000 + np.arange(n_hits) * T
+    hits = slots + rng.normal(0, jitter_ms / 1000, n_hits)
+
+    # 細時間軸（模擬韌體）與 SDK 取樣時間軸
+    fine = np.arange(0, total, 1 / 8000)
+    t = np.arange(0, total, 1 / fs)
+    progress = np.arange(n_hits) / n_hits
+    lift_mu = np.where(fatigue & (progress > 0.6), 0.9 - (progress - 0.6) * 1.6, 0.9)
+
+    raw = np.zeros((len(t), 2), np.float32)
+    dig = np.zeros((len(t), 2), bool)
+    for k in range(2):
+        sel = slice(k, None, 2)
+        curve = _key_curve(fine, hits[sel], rng, lift_mu[sel], T)
+        # 感測器雜訊（韌體和 SDK 看到的是同一條訊號）
+        noise = np.convolve(rng.normal(0, 0.02, len(fine)), np.ones(8) / 8, "same")
+        curve = curve + noise
+        # 韌體以細時間軸判定真正的按鍵狀態
+        (pr,), (rl,) = simulate(fine, curve, [true_setting], releases=True)
+        ev_t = np.concatenate([pr, rl])
+        ev_v = np.concatenate([np.ones(len(pr)), np.zeros(len(rl))])
+        order = np.argsort(ev_t, kind="stable")
+        ev_t, ev_v = ev_t[order], ev_v[order]
+        pos = np.searchsorted(ev_t, t - 0.001, side="right") - 1  # 約 1ms 延遲
+        dig[:, k] = np.where(pos >= 0, ev_v[np.maximum(pos, 0)] > 0.5, False)
+        # SDK 取樣：加雜訊、量化成 8-bit
+        d = np.interp(t, fine, curve)
+        raw[:, k] = np.clip(np.round(d / DEFAULT_MM_PER_UNIT * 255) / 255, 0, 1)
+
+    return Recording(t, raw, dig, dict(
+        bpm=bpm, beat0=beat0, seconds=seconds, keys=list(KEYS),
+        mm_per_unit=DEFAULT_MM_PER_UNIT, source="mock", seed=seed,
+        created=datetime.now().isoformat(timespec="seconds")))
