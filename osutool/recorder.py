@@ -290,15 +290,22 @@ def overlay(keys=DEFAULT_KEYS, setting=None, mm_per_unit: float | None = None,
     keys = _physical(keys)
     mm = mm_per_unit or DEFAULT_MM_PER_UNIT
     sdk = connect(keys)
+    winmm = ctypes.windll.winmm
+    winmm.timeBeginPeriod(1)  # 讓 time.sleep 精度到 1ms，才讀得到約 1000 Hz
     try:
         print(f"\n用 {fmt_setting(setting)} 即時模擬。")
         print("把 osu! 設成「無邊框」或「視窗」模式（獨佔全螢幕會蓋住疊加視窗），照平常一樣玩。")
         print("疊加視窗不會擋滑鼠。要結束時切回這個終端機視窗按 Ctrl+C"
               + (f"，或 {minutes:g} 分鐘後自動結束。" if minutes else "。"))
-        print("  白線：觸發點　藍線：要抬到這裡才會放開　綠虛線：要壓到這裡才會再觸發")
+        print("  白線：觸發點　藍線：要抬到這裡才會放開（RT 不中斷關時，最高到觸發點）　綠虛線：要壓到這裡才會再觸發")
         print("  閃黃色「抬 x / 需 y」：抬了但沒放開，連打時這下會漏\n")
+        sdk.errors = 0
         lines = run_overlay(sdk, keys, setting, mm, pos, scale, minutes)
+        errors, last_error = sdk.errors, sdk.last_error
     finally:
+        winmm.timeEndPeriod(1)
         sdk.close()
         _drain_console()
     print("\n".join(lines))
+    if errors:
+        print(f"⚠ 期間 SDK 回傳 {errors} 次錯誤碼（{result_name(last_error)}），統計可能不完整。")

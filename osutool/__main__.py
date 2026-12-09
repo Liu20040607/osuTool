@@ -189,7 +189,7 @@ def _main(argv=None):
     so.add_argument("--crt", choices=["auto", "off", "on"], default=None,
                     help="Wootility 是否開 RT 不中斷（即時模式不能自動判斷，auto 視為關）")
     so.add_argument("--mm-per-unit", type=positive_float, default=None)
-    so.add_argument("--pos", type=pos_arg, default=None, help="視窗位置 x,y（預設螢幕右側）")
+    so.add_argument("--pos", type=pos_arg, default=None, help="視窗位置 x,y（預設螢幕右側；負座標請寫成 --pos=-100,200）")
     so.add_argument("--scale", type=positive_float, default=1.0, help="大小倍率")
     so.add_argument("--minutes", type=positive_float, default=None, help="幾分鐘後自動結束")
 

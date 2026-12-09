@@ -40,6 +40,7 @@ class Reader(threading.Thread):
         self.stop = threading.Event()
         self.t0 = time.perf_counter()
         self.elapsed = 0.0
+        self.samples = 0
 
     def run(self):
         read = self.sdk.read
@@ -59,6 +60,7 @@ class Reader(threading.Thread):
                 for k in range(2):
                     self.trace[k].append((t, self.depth[k], self.lives[k].pressed))
             self.elapsed = t
+            self.samples += 1
             nxt += self.dt
             delay = nxt - time.perf_counter()
             if delay > 0:
@@ -194,4 +196,9 @@ def run_overlay(sdk, keys: tuple[Key, Key], setting: Setting, mm: float,
             root.destroy()
         except Exception:  # noqa: BLE001
             pass
-    return summarize([k.name for k in keys], reader.lives, reader.elapsed)
+    lines = summarize([k.name for k in keys], reader.lives, reader.elapsed)
+    hz = reader.samples / max(reader.elapsed, 1e-9)
+    lines.insert(1, f"  （讀取頻率約 {hz:.0f} Hz）")
+    if hz < 500:
+        lines.append(f"  ⚠ 讀取頻率只有約 {hz:.0f} Hz，快速連打時可能漏看幾下。")
+    return lines

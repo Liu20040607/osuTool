@@ -85,6 +85,7 @@ def test_overlay_draws_and_summarizes(monkeypatch):
     lines = ov.run_overlay(sdk, parse_keys("Z,X"), Setting(0.8, 0.2, 0.2, False), 4.0,
                            minutes=0.01)
     assert lines[0].startswith("=== 即時測試結果")
-    assert "Z：按下" in lines[1] and "X：按下" in lines[2]
+    assert "讀取頻率" in lines[1]
+    assert "Z：按下" in lines[2] and "X：按下" in lines[3]
     root = FakeTk.instances[-1]
     assert root.quitted  # minutes 到了會自動結束

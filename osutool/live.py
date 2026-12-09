@@ -71,8 +71,10 @@ class LiveKey:
         elif was_pressed:
             self._low = min(self._low, d)
             lift = self._deep - self._low
-            if lift >= MIN_LIFT_MM and d - self._low >= max(MIN_REPUSH_MM, P):
-                ev = ShortLift(t, lift, R)
+            if lift >= MIN_LIFT_MM and d - self._low >= MIN_REPUSH_MM - 1e-9:
+                # 抬起量以 RT 的基準（按下後最深處）計算；CRT 關時回到觸發點以上也會放開
+                need = R if s.continuous else min(R, self.ext - A)
+                ev = ShortLift(t, max(self.ext - self._low, lift), need)
                 self.short_lifts.append(ev)
                 self._deep = self._low = d
             elif d >= self._deep:
@@ -84,9 +86,9 @@ class LiveKey:
         """按住中：深度要回到這裡以上才會放開。"""
         if not self.pressed:
             return None
-        if self.armed:
-            return max(self.ext - self.setting.rt_release, 0.0)
-        return None
+        s = self.setting
+        floor = self.top_deadzone if s.continuous else s.actuation
+        return max(self.ext - s.rt_release, floor)
 
     @property
     def press_line(self) -> float:
@@ -107,14 +109,19 @@ def summarize(keys_names, lives: list[LiveKey], seconds: float) -> list[str]:
                      f"最大 {lifts.max():.2f}mm，RT 放開設定 {lk.setting.rt_release:.2f}mm）")
         out.append(line)
     allf = np.array([e.lift for lk in lives for e in lk.short_lifts])
+    need = np.array([e.need for lk in lives for e in lk.short_lifts])
     total = sum(lk.presses for lk in lives)
+    if total == 0:
+        out.append("  ⚠ 完全沒有偵測到按下：確認 --keys 是你打的鍵，或先用 probe 檢查 SDK 有沒有讀到深度。")
+        return out
     if not len(allf):
         out.append("  沒有出現「抬了但沒放開」的情況，RT 放開對你的連打來說夠小。")
         return out
-    rate = len(allf) / max(total, 1)
     s = lives[0].setting
-    close = allf[allf >= 0.7 * s.rt_release]
-    out.append(f"  約每 {1 / rate:.0f} 下就有一次抬了但沒放開（連打時那一下會漏）。")
+    strokes = total + len(allf)
+    close = allf[allf >= 0.7 * need]
+    out.append(f"  {len(allf) / strokes:.1%} 的下壓（約每 {max(1, round(strokes / len(allf)))} 下一次）"
+               "抬了但沒放開（連打時那一下會漏）。")
     if len(close) >= 0.5 * len(allf):
         sug = max(0.05, float(np.percentile(allf, 25)))
         out.append(f"  大部分只差一點（≥ {0.7 * s.rt_release:.2f}mm）：RT 放開可以試著改小到約 {sug:.2f}mm，"

@@ -1,4 +1,5 @@
 import numpy as np
+import pytest
 
 from osutool.analysis import analyze
 from osutool.mock import make_mock
@@ -115,3 +116,81 @@ def test_stream_window_excludes_hold_section():
 def test_old_recording_without_holds_says_so():
     r = analyze(make_mock(220, 8, seed=5), Setting(0.8, 0.2, 0.2, False), grid=GRID, top=2)
     assert "這次沒有滑條測試" in r
+
+
+# ---------- 第二輪審查的回歸測試 ----------
+
+BEAT = 60 / 220
+
+
+def _hold_curve(release_s=0.03, slip=None, bounce=False, rest=0.0):
+    """t=0.5 開始按住 2 拍（到 0.5+2*BEAT），1.8mm。"""
+    t = np.arange(0, 2.0, 0.001)
+    s, e = 0.5, 0.5 + 2 * BEAT
+    d = np.full_like(t, rest)
+    d[(t >= s) & (t < e)] = 1.8
+    ramp = (t >= e) & (t < e + release_s)
+    d[ramp] = 1.8 + (rest - 1.8) * (t[ramp] - e) / release_s
+    if slip:
+        m = (t >= s + 0.8 * BEAT) & (t < s + 0.8 * BEAT + slip)
+        d[m] = 0.2
+    if bounce:
+        m = (t >= e + release_s + 0.04) & (t < e + release_s + 0.06)
+        d[m] = 0.6
+    return t, d, s, e
+
+
+@pytest.mark.parametrize("release_s", [0.03, 0.1, 0.15])
+def test_slow_release_is_not_wobble(release_s):
+    from osutool.standard import find_hold
+    t, d, s, e = _hold_curve(release_s)
+    r = find_hold(t, d, s, e, 0.0, BEAT)
+    assert r is not None and r.wobble < 0.1 and not r.slip
+
+
+def test_post_release_bounce_is_ignored():
+    from osutool.standard import find_hold
+    t, d, s, e = _hold_curve(bounce=True)
+    r = find_hold(t, d, s, e, 0.0, BEAT)
+    assert r.wobble < 0.1
+
+
+def test_slip_mid_hold_is_one_broken_hold():
+    from osutool.standard import find_hold
+    t, d, s, e = _hold_curve(slip=0.3 * BEAT)
+    r = find_hold(t, d, s, e, 0.0, BEAT)
+    assert r.slip
+    stats = HoldStats([r], 1, np.array([]))
+    assert len(stats.wobble) == 0  # 不算進晃動（下限）
+    from osutool.rt_model import simulate_events
+    for rel in (0.1, 0.4, 0.8):
+        for crt in (False, True):
+            (p,), (q,) = simulate_events(t, d, [Setting(0.8, 0.2, rel, crt)])
+            h = evaluate_holds(t, [p, np.array([])], [q, np.array([])], stats, 0, 2)
+            assert h.breaks == 1
+
+
+def test_rest_depth_near_threshold_does_not_inflate_bound():
+    def lo(rest):
+        rec = make_mock(220, 6, seed=3, holds=12, hold_wobble=0.1, rest_depth=rest)
+        hs = hold_stats(rec.t, rec.depth_mm(), [tuple(h) for h in rec.meta["holds"]], BEAT)
+        assert len(hs.regions) == 12 and hs.slips == 0
+        return release_bounds(hs, np.full(20, 1.0)).lo
+    assert abs(lo(0.38) - lo(0.0)) < 0.05
+
+
+def test_failed_hold_detection_is_reported_not_scored():
+    rec = make_mock(220, 8, seed=6, holds=12)
+    rec.raw[rec.t > rec.meta["stream"][1] + 0.2] = 0  # 滑條測試時完全沒按
+    r = analyze(rec, Setting(0.8, 0.2, 0.2, False), grid=GRID, top=2)
+    assert "滑條測試只偵測到 0 / 12" in r and "這次沒有滑條測試" not in r
+    assert "滑條斷" not in r.split("建議設定：")[1].split("\n")[1]
+
+
+def test_recommendation_does_not_break_sliders_when_in_range_option_exists():
+    rec = make_mock(220, 10, seed=3, holds=12, hold_wobble=0.1)
+    r = analyze(rec, Setting(0.8, 0.2, 0.2, False), grid=SettingGrid.default(0.1), top=3)
+    head = r.split("─── 以下是詳細資料")[0]
+    assert "安全範圍" in head
+    sim = head.split("模擬：")[1].split("\n")[0]
+    assert "滑條斷 0" in sim

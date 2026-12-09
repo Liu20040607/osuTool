@@ -13,18 +13,20 @@ import numpy as np
 
 from .rt_model import Setting
 
-HOLD_THRESHOLD_MM = 0.4  # 深度超過這個值視為「正在按住」
-RELEASE_TAIL_S = 0.05  # 按住結束時，最後這段下降視為正常放開，不算晃動
-MERGE_GAP_BEATS = 0.25  # 按住中短暫掉到門檻以下（大幅晃動）仍視為同一次按住
+ENTER_MM = 0.4  # 比休息時的深度再深這麼多，才算「按下去了」
+EXIT_MM = 0.2  # 回到休息深度＋這個值以內，才算「放開了」（遲滯，避免在門檻附近來回）
+BLIP_S = 0.04  # 短於這個的碰觸（放開後回彈、按下前擦到）不算按住的一部分
+RELEASE_SPEED = 5.0  # mm/s：放開時深度下降比這個快，視為正常放開（不算晃動）
 
 
 @dataclass
 class HoldRegion:
     key: int
-    i0: int  # 開始按下（深度超過門檻）
+    i0: int  # 開始按下（深度超過 休息＋ENTER）
     i_settle_end: int  # 開始放開前的最後一點（之後是正常放開）
-    i1: int  # 放開完成（深度回到門檻以下）
+    i1: int  # 放開完成（深度回到 休息＋EXIT 以下）
     wobble: float  # 按住期間，從最深處往回彈的最大量（mm）
+    slip: bool = False  # 按住中途掉回 休息＋ENTER 以下又壓下（等於放開過，任何設定都會斷）
 
 
 @dataclass
@@ -32,10 +34,20 @@ class HoldStats:
     regions: list[HoldRegion]
     expected: int  # 時間表上的滑條數
     rest_level: np.ndarray  # 滑條之間手指停留的深度（每段的中位數）
+    latency: float = 0.0  # 你按下的時間相對節拍器（含音訊延遲）
 
     @property
     def wobble(self) -> np.ndarray:
-        return np.array([r.wobble for r in self.regions])
+        """正常按住（不含中途滑掉）的晃動量。"""
+        return np.array([r.wobble for r in self.regions if not r.slip])
+
+    @property
+    def slips(self) -> int:
+        return sum(r.slip for r in self.regions)
+
+    @property
+    def usable(self) -> bool:
+        return len(self.regions) >= max(3, 0.5 * self.expected) and len(self.wobble) >= 3
 
 
 def _runs(mask: np.ndarray) -> list[tuple[int, int]]:
@@ -45,53 +57,84 @@ def _runs(mask: np.ndarray) -> list[tuple[int, int]]:
     return list(zip(np.flatnonzero(d == 1), np.flatnonzero(d == -1)))
 
 
-def find_holds(t: np.ndarray, d: np.ndarray, t0: float, t1: float, beat: float,
-               key: int = 0, thr: float = HOLD_THRESHOLD_MM) -> list[HoldRegion]:
-    """在 [t0, t1) 之間找出這顆鍵的每一次按住，並量出按住期間的晃動量。"""
+def find_hold(t: np.ndarray, d: np.ndarray, s: float, e: float, latency: float, beat: float,
+              rest: float = 0.0, key: int = 0) -> HoldRegion | None:
+    """找出時間表上第 (s, e) 個滑條的實際按住區間，量出按住期間的晃動量。"""
+    enter, leave = rest + ENTER_MM, rest + EXIT_MM
+    lo, hi = np.searchsorted(t, [s + latency - 0.4 * beat, e + latency + 0.4 * beat])
+    runs = [(a + lo, b + lo) for a, b in _runs(d[lo:hi] >= leave)
+            if t[b + lo - 1] - t[a + lo] >= BLIP_S and d[a + lo:b + lo].max() >= enter]
+    if not runs:
+        return None
+    a, b = runs[0][0], runs[-1][1]
+    i0 = a + int(np.argmax(d[a:b] >= enter))
+    # 正常放開：從最後往前，深度還在快速下降的部分都算放開動作
+    dt = float(np.median(np.diff(t[lo:hi]))) if hi - lo > 1 else 0.001
+    w = max(1, int(round(0.01 / max(dt, 1e-4))))
+    r = b - 1
+    while r - w > i0 and d[r - w] - d[r] >= RELEASE_SPEED * (t[r] - t[r - w]):
+        r -= 1
+    e_idx = max(r, i0)
+    # 按住途中掉回「按下」門檻以下又壓回去：等於放開過一次，不是晃動
+    slip = bool(np.any(d[i0:e_idx + 1] < enter))
+    seg = d[i0:e_idx + 1]
+    wobble = float(np.max(np.maximum.accumulate(seg) - seg)) if len(seg) else 0.0
+    return HoldRegion(key, i0, e_idx, b, wobble, slip)
+
+
+def find_holds(t, d, t0, t1, beat, key=0, rest: float = 0.0) -> list[HoldRegion]:
+    """沒有時間表時（測試用）：在 [t0, t1) 之間把每段按下都當成一個滑條。"""
     lo, hi = np.searchsorted(t, [t0, t1])
-    runs = [(a + lo, b + lo) for a, b in _runs(d[lo:hi] >= thr)]
-    merged: list[list[int]] = []
-    for a, b in runs:
-        if merged and t[a] - t[merged[-1][1] - 1] < MERGE_GAP_BEATS * beat:
-            merged[-1][1] = b
-        else:
-            merged.append([a, b])
     out = []
-    for a, b in merged:
-        if t[b - 1] - t[a] < 0.5 * beat:  # 太短：不是按住（例如誤觸）
-            continue
-        # 正常放開：從最後往前找到開始下降的地方（最多排除 RELEASE_TAIL_S）
-        j = best = b - 1
-        while j > a:
-            if d[j] > d[best]:
-                best = j
-            elif d[best] - d[j] > 0.05:
-                break
-            j -= 1
-        tail_start = int(np.searchsorted(t, t[b - 1] - RELEASE_TAIL_S))
-        e = max(best, tail_start, a)
-        seg = d[a:e + 1]
-        wobble = float(np.max(np.maximum.accumulate(seg) - seg)) if len(seg) else 0.0
-        out.append(HoldRegion(key, a, e, b, wobble))
+    for a, b in _runs(d[lo:hi] >= rest + EXIT_MM):
+        ta, tb = t[a + lo], t[b + lo - 1]
+        if tb - ta >= 0.5 * beat:
+            r = find_hold(t, d, ta + 0.4 * beat, tb - 0.4 * beat, 0.0, beat, rest, key)
+            if r is not None:
+                out.append(r)
     return out
+
+
+def _gaps(holds_meta, key: int, beat: float):
+    """這顆鍵沒有在按的時段（排除自己滑條前後各留一點空間）。"""
+    mine = sorted((s, e) for s, e, k in holds_meta if k == key)
+    start = holds_meta[0][0] - beat
+    for s, e in mine:
+        yield start, s - 0.15 * beat
+        start = e + 0.6 * beat
+    yield start, holds_meta[-1][1] + 0.5
 
 
 def hold_stats(t, depth, holds_meta, beat: float) -> HoldStats | None:
     if not holds_meta:
         return None
-    t0 = holds_meta[0][0] - beat
-    t1 = holds_meta[-1][1] + 0.5
-    regions, rest = [], []
+    # 1. 每顆鍵休息時停在哪
+    rest_k, rest_levels = [], []
     for k in range(2):
-        rs = find_holds(t, depth[:, k], t0, t1, beat, k)
-        regions += rs
-        for r0, r1 in zip(rs[:-1], rs[1:]):
-            a = int(np.searchsorted(t, t[r0.i1 - 1] + 0.05))
-            b = int(np.searchsorted(t, t[r1.i0] - 0.05))
+        vals = []
+        for g0, g1 in _gaps(holds_meta, k, beat):
+            a, b = np.searchsorted(t, [g0, g1])
             if b - a > 10:
-                rest.append(float(np.median(depth[a:b, k])))
+                m = float(np.median(depth[a:b, k]))
+                vals.append(m)
+                rest_levels.append(m)
+        rest_k.append(float(np.median(vals)) if vals else 0.0)
+    # 2. 你按下的時間相對節拍器的延遲
+    lats = []
+    for s, e, k in holds_meta:
+        a, b = np.searchsorted(t, [s - 0.3 * beat, s + 0.6 * beat])
+        hit = np.flatnonzero(depth[a:b, k] >= rest_k[k] + ENTER_MM)
+        if len(hit):
+            lats.append(t[a + hit[0]] - s)
+    lat = float(np.clip(np.median(lats), -0.15, 0.3)) if lats else 0.0
+    # 3. 逐一對照時間表找出每個滑條
+    regions = []
+    for s, e, k in holds_meta:
+        r = find_hold(t, depth[:, k], s, e, lat, beat, rest_k[k], k)
+        if r is not None:
+            regions.append(r)
     regions.sort(key=lambda r: r.i0)
-    return HoldStats(regions, len(holds_meta), np.array(rest))
+    return HoldStats(regions, len(holds_meta), np.array(rest_levels), lat)
 
 
 @dataclass
@@ -154,7 +197,7 @@ class Bounds:
 
 
 def release_bounds(hold: HoldStats | None, stream_lifts: np.ndarray) -> Bounds:
-    lo = float(np.percentile(hold.wobble, 95)) if hold and len(hold.regions) >= 3 else None
+    lo = float(np.percentile(hold.wobble, 95)) if hold and hold.usable else None
     hi = float(np.percentile(stream_lifts, 5)) if len(stream_lifts) >= 10 else None
     return Bounds(lo, hi)
 
@@ -199,22 +242,32 @@ def crt_verdict(best_on: Outcome | None, best_off: Outcome | None, n_notes: floa
     why = [f"開：{best_on.summary()}（{fmt_setting(best_on.setting)}）",
            f"關：{best_off.summary()}（{fmt_setting(best_off.setting)}）"]
     hb = lambda o: o.hold.breaks + o.hold.start_misses if o.hold else 0  # noqa: E731
+
+    def reasons(better: Outcome, worse: Outcome, mode_on: bool) -> list[str]:
+        r = []
+        if worse.stream_misses > better.stream_misses:
+            r.append(f"{'開啟' if mode_on else '關閉'}時連打少漏 {worse.stream_misses - better.stream_misses} 下。")
+        if hb(worse) > hb(better):
+            if mode_on:
+                r.append(f"關閉時，按住滑條的手指只要回到觸發點（{worse.setting.actuation:.2f}mm）以上就會被放開；"
+                         "開啟後只要不回彈超過 RT 放開的量就能一直按住。")
+            else:
+                r.append(f"關閉時滑條少斷 {hb(worse) - hb(better)} 次。")
+        if worse.extras > better.extras:
+            if mode_on:
+                r.append("關閉時，手指經過觸發點附近的抖動會重複觸發（多按），開啟比較乾淨。")
+            else:
+                r.append("開啟後，手指休息或輕放在鍵上時的小晃動會被當成按下（多按），關閉比較乾淨。")
+        return r
+
     if diff >= margin:
-        if hb(best_off) > hb(best_on):
-            why.append(f"關閉時，按住滑條的手指只要回到觸發點（{best_off.setting.actuation:.2f}mm）以上就會被放開；"
-                       "你按住時壓得不夠深或會放鬆，開啟後只要不回彈超過 RT 放開的量就能一直按住。")
-        if shallow_frac is not None and shallow_frac >= 0.05:
-            why.append(f"你有 {shallow_frac:.0%} 的連打下壓沒有壓過關閉時建議的觸發點"
-                       f"（{best_off.setting.actuation:.2f}mm），關閉時手指一抬過觸發點就要重新壓過它；"
-                       "開啟後只看手指相對移動，淺壓也能觸發。")
-        elif hb(best_off) <= hb(best_on):
-            why.append("開啟後漏打或滑條斷的次數明顯較少。")
+        why += reasons(best_on, best_off, True)
+        if shallow_frac is not None and shallow_frac >= 0.05 and best_off.stream_misses > best_on.stream_misses:
+            why.append(f"你有 {shallow_frac:.0%} 的連打下壓沒有壓過觸發點（{best_off.setting.actuation:.2f}mm），"
+                       "關閉時手指一抬過觸發點就要重新壓過它；開啟後只看手指相對移動，淺壓也能觸發。")
         return "開", why
     if diff <= -margin:
-        if best_on.extras > best_off.extras:
-            why.append("開啟後手指休息或輕放在鍵上時的小晃動會被當成按下（多按），關閉比較乾淨。")
-        else:
-            why.append("關閉時漏打或滑條斷的次數明顯較少。")
+        why += reasons(best_off, best_on, False)
         return "不用開", why
     why.append("兩者差距很小，維持你習慣的就好。如果你想把觸發點設深一點來防誤觸，開啟比較不會漏。")
     return "都可以", why

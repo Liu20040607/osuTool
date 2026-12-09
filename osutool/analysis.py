@@ -9,7 +9,7 @@ import numpy as np
 from .recording import Recording
 from .rt_model import Setting, SettingGrid, simulate, simulate_events
 from .session import hold_schedule, stream_window
-from .standard import (Outcome, crt_verdict, evaluate_holds, fmt_setting, hold_stats,
+from .standard import (EXTRA_WEIGHT, Outcome, crt_verdict, evaluate_holds, fmt_setting, hold_stats,
                        release_bounds, standard_score)
 
 # 每 1% 的漏打/多打，視為增加多少 ms 的間隔抖動（評分用）
@@ -199,10 +199,11 @@ class GridResult:
 
 
 def neighbor_mean(score: np.ndarray, shape) -> np.ndarray:
+    """和相鄰設定平均。邊緣用自己的值補（不然邊緣的格子少了一邊的鄰居，會被平均得比較好看）。"""
     g = score.reshape(shape)
     acc = np.zeros_like(g)
     cnt = np.zeros_like(g)
-    padded = np.pad(g, ((0, 0), (1, 1), (1, 1), (1, 1)), constant_values=np.nan)
+    padded = np.pad(g, ((0, 0), (1, 1), (1, 1), (1, 1)), mode="edge")
     _, na, np_, nr = shape
     for da in range(3):
         for dp in range(3):
@@ -376,13 +377,21 @@ def analyze(rec: Recording, current: Setting | None, crt_mode: str = "auto",
                                                         current.rt_release, c), w0, w1)
                 for c in modes]
         best_v = max(vals, key=lambda v: v.match_pct)
-        validated_crt = best_v.continuous
         match_pct = best_v.match_pct
-        current = Setting(current.actuation, current.rt_press, current.rt_release, best_v.continuous)
+        others = [v.match_pct for v in vals if v is not best_v]
+        # 只有明顯比較吻合（≥90%，且比另一種高 2 個百分點以上）才算判斷出 CRT 開／關
+        if best_v.match_pct >= 90 and all(best_v.match_pct - o >= 2.0 for o in others):
+            validated_crt = best_v.continuous
+            current = Setting(current.actuation, current.rt_press, current.rt_release,
+                              best_v.continuous)
+        elif crt_mode == "on":
+            current = Setting(current.actuation, current.rt_press, current.rt_release, True)
         p("【模型驗證】用你目前的設定模擬，和鍵盤實際送出的按鍵比對")
         for v in vals:
             p(f"  假設 CRT{'開' if v.continuous else '關'}：吻合 {v.match_pct:.1f}%  "
               f"（實際 {v.real_presses} 下 / 模擬 {v.sim_presses} 下，時間差中位數 {v.median_dt_ms:+.1f}ms）")
+        if len(vals) > 1 and validated_crt is None:
+            p("  這次錄製無法分辨 RT 不中斷是開或關（兩種模擬差不多吻合），請用 --crt on/off 指定。")
         p(f"  實測觸發深度 {best_v.measured_actuation:.2f}mm（設定 {current.actuation:.2f}）  "
           f"RT 按下 {best_v.measured_press:.2f}mm（設定 {current.rt_press:.2f}）  "
           f"RT 放開 {best_v.measured_release:.2f}mm（設定 {current.rt_release:.2f}）")
@@ -409,12 +418,13 @@ def analyze(rec: Recording, current: Setting | None, crt_mode: str = "auto",
     holds_meta = hold_schedule(rec.meta)
     hs = hold_stats(t, depth, holds_meta, beat)
     if hs is not None:
-        p(f"  滑條測試：偵測到 {len(hs.regions)} / {hs.expected} 個按住")
+        p(f"  滑條測試：偵測到 {len(hs.regions)} / {hs.expected} 個按住"
+          f"（你按下的時間比節拍器 {hs.latency * 1000:+.0f}ms，含音訊延遲）")
         p(f"        按住時的晃動（從最深處往回彈）{fmt_range(hs.wobble)}")
         if len(hs.rest_level):
             p(f"        滑條之間手指停在 {fmt_range(hs.rest_level)}")
-        if len(hs.regions) < 0.5 * hs.expected:
-            p("  ⚠ 滑條測試偵測到的按住太少，滑條相關的判斷可能不準。")
+        if hs.slips:
+            p(f"        其中 {hs.slips} 個按住中途手指幾乎完全放開又壓下（任何設定都會斷，不算進晃動）")
     p("")
 
     # 全部設定模擬（連打＋滑條）
@@ -423,17 +433,22 @@ def analyze(rec: Recording, current: Setting | None, crt_mode: str = "auto",
     pv, pb = sim[0][0], sim[1][0]
     rv, rb = sim[0][1], sim[1][1]
     metrics = [evaluate(a, b, w0, w1, T, beat0) for a, b in zip(pv, pb)]
-    if hs is not None:
+    use_holds = hs is not None and hs.usable
+    if use_holds:
         h0, h1 = holds_meta[0][0] - beat, holds_meta[-1][1] + 0.5
         hres = [evaluate_holds(t, [a, b], [c, d], hs, h0, h1)
                 for a, b, c, d in zip(pv, pb, rv, rb)]
     else:
         hres = [None] * len(settings)
-    n_notes = (w1 - w0) / T + (hs.expected if hs else 0)
-    score = np.array([standard_score(m.misses, m.extras, h, n_notes, m.jitter_ms)
-                      for m, h in zip(metrics, hres)])
-    robust = neighbor_mean(score, grid.shape)
-    order = np.argsort(robust)
+    n_notes = (w1 - w0) / T + (hs.expected if use_holds else 0)
+    # 連打的分數和相鄰設定平均（避免挑到剛好運氣好的組合）；
+    # 滑條斷不平均：RT 放開差 0.1mm 就可能從「全部斷」變成「都不斷」，平均會把這個邊界抹掉
+    stream_score = np.array([standard_score(m.misses, m.extras, None, n_notes, m.jitter_ms)
+                             for m in metrics])
+    hold_term = np.array([standard_score(0, 0, h, n_notes, 0.0) for h in hres])
+    raw = stream_score + hold_term
+    robust = neighbor_mean(stream_score, grid.shape) + hold_term
+    order = np.lexsort((raw, robust))
 
     def outcome(i) -> Outcome:
         m = metrics[i]
@@ -454,11 +469,9 @@ def analyze(rec: Recording, current: Setting | None, crt_mode: str = "auto",
         if key in seen:
             groups[seen[key]].append(i)
             continue
-        if len(groups) >= top:
-            continue
         seen[key] = len(groups)
         groups.append([i])
-    for r, g in enumerate(groups, 1):
+    for r, g in enumerate(groups[:top], 1):
         acts = sorted(settings[i].actuation for i in g)
         line = row(settings[g[0]], outcome(g[0]), r)
         if len(acts) > 1:
@@ -471,7 +484,7 @@ def analyze(rec: Recording, current: Setting | None, crt_mode: str = "auto",
         cv, cr = zip(*(simulate_events(t, depth[:, k], [current]) for k in range(2)))
         cv, cr = [x[0] for x in cv], [x[0] for x in cr]
         cur_m = evaluate(cv[0], cv[1], w0, w1, T, beat0)
-        cur_h = evaluate_holds(t, cv, cr, hs, h0, h1) if hs is not None else None
+        cur_h = evaluate_holds(t, cv, cr, hs, h0, h1) if use_holds else None
         cur_o = Outcome(current, cur_m.misses, cur_m.extras, cur_h, cur_m.jitter_ms,
                         standard_score(cur_m.misses, cur_m.extras, cur_h, n_notes, cur_m.jitter_ms))
         rank = None
@@ -561,12 +574,22 @@ def analyze(rec: Recording, current: Setting | None, crt_mode: str = "auto",
         q(f"     上限 {bounds.hi:.2f}mm：連打時你最小的 5% 抬起量。放開設得比這大，抬不夠的那下就會漏。")
     if bounds.lo is not None:
         q(f"     下限 {bounds.lo:.2f}mm：按住滑條時手指的晃動（95%）。放開設得比這小，按住時會被判定放開，滑條就斷。")
-    else:
+    elif hs is None:
         q("     （這次沒有滑條測試，不知道下限。只看連打會一直推薦最小的 RT 放開，"
           "但那樣按住滑條容易斷；建議用預設的 --holds 重錄一次）")
+    else:
+        q(f"     ⚠ 滑條測試只偵測到 {len(hs.regions)} / {hs.expected} 個正常的按住，無法估計下限，"
+          "滑條也沒有算進評分。請在高音時按下並按住、低音時放開，兩個滑條之間把手指抬起來，再錄一次。")
+    if use_holds and hs.slips:
+        q(f"     另外有 {hs.slips} 個滑條按到一半手指幾乎完全放開又壓下：任何設定都會斷，要靠練習按穩。")
     if bounds.fits is True:
-        q(f"     → 安全範圍 {bounds.lo:.2f}～{bounds.hi:.2f}mm，建議值 {best.rt_release:.2f}mm"
-          + ("" if bounds.lo <= best.rt_release <= bounds.hi else "（模擬考慮了實際觸發時機，略超出範圍）"))
+        q(f"     → 安全範圍 {bounds.lo:.2f}～{bounds.hi:.2f}mm，建議值 {best.rt_release:.2f}mm")
+        h = best_o.hold
+        if best.rt_release < bounds.lo and h is not None and h.breaks:
+            q(f"     ⚠ 建議值低於下限：模擬中按住滑條會斷 {h.breaks} 次，"
+              f"換來連打少漏；如果你比較在意滑條，改用 {bounds.lo:.2f}mm 以上。")
+        elif best.rt_release > bounds.hi and best_o.stream_misses:
+            q(f"     ⚠ 建議值高於上限：連打會漏 {best_o.stream_misses} 下，換來滑條比較穩。")
     elif bounds.fits is False:
         q(f"     ⚠ 沒有任何 RT 放開值能同時顧到兩邊：按住晃動 {bounds.lo:.2f}mm ≥ 連打抬起 {bounds.hi:.2f}mm。")
         q("       這是手法造成的，調參數只能二選一：")
@@ -584,8 +607,11 @@ def analyze(rec: Recording, current: Setting | None, crt_mode: str = "auto",
             near = grid.actuations[np.argmin(np.abs(grid.actuations - current.actuation))]
             if abs(near - current.actuation) <= 0.051:
                 fix_a = float(near)
-        cand = {c: [i for i in order if settings[i].continuous == c
-                    and (fix_a is None or abs(settings[i].actuation - fix_a) < 1e-6)]
+        # 各模式用「實際次數」最好的那組來比（不用平均後的分數，避免兩邊比的是不同 RT 值的平均）
+        cost = lambda i: (outcome(i).breaks + EXTRA_WEIGHT * outcome(i).extras, raw[i])  # noqa: E731
+        cand = {c: sorted((i for i in range(len(settings)) if settings[i].continuous == c
+                           and (fix_a is None or abs(settings[i].actuation - fix_a) < 1e-6)),
+                          key=cost)
                 for c in (True, False)}
         if cand[True] and cand[False]:
             off_a = settings[cand[False][0]].actuation
@@ -604,7 +630,8 @@ def analyze(rec: Recording, current: Setting | None, crt_mode: str = "auto",
               f"另一種模式的結果還沒用你的鍵盤驗證過：改成{'開' if verdict == '開' else '關'}後再錄一次，"
               f"加上 --crt {'on' if verdict == '開' else 'off'}，看模型驗證是否吻合。")
 
-    if current and cur_o is not None and cur_o.breaks <= best_o.breaks + 1 \
+    if current and cur_o is not None and cur_o.stream_misses <= best_o.stream_misses + 1 \
+            and (cur_o.hold.breaks if cur_o.hold else 0) <= (best_o.hold.breaks if best_o.hold else 0) \
             and cur_o.extras <= best_o.extras + 2:
         q("")
         q("  你目前的設定和建議設定差距很小：不穩主要來自手指本身，改參數幫助有限，多練習會比較有效。")
