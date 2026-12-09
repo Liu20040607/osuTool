@@ -96,8 +96,10 @@ def find_holds(t, d, t0, t1, beat, key=0, rest: float = 0.0) -> list[HoldRegion]
 
 
 def _gaps(holds_meta, key: int, beat: float):
-    """這顆鍵沒有在按的時段（排除自己滑條前後各留一點空間）。"""
-    mine = sorted((s, e) for s, e, k in holds_meta if k == key)
+    """兩顆鍵都不該按的時段（滑條之間的休息，前後各留一點空間）。
+
+    不只排除這顆鍵自己的滑條：使用者可能把兩顆鍵用反。"""
+    mine = sorted((s, e) for s, e, _ in holds_meta)
     start = holds_meta[0][0] - beat
     for s, e in mine:
         yield start, s - 0.15 * beat
@@ -123,14 +125,18 @@ def hold_stats(t, depth, holds_meta, beat: float) -> HoldStats | None:
     lats = []
     for s, e, k in holds_meta:
         a, b = np.searchsorted(t, [s - 0.3 * beat, s + 0.6 * beat])
-        hit = np.flatnonzero(depth[a:b, k] >= rest_k[k] + ENTER_MM)
-        if len(hit):
+        onsets = [np.flatnonzero(depth[a:b, kk] >= rest_k[kk] + ENTER_MM) for kk in (k, 1 - k)]
+        hit = next((h for h in onsets if len(h)), None)  # 先看排定的鍵，沒有就看另一顆
+        if hit is not None:
             lats.append(t[a + hit[0]] - s)
     lat = float(np.clip(np.median(lats), -0.15, 0.3)) if lats else 0.0
     # 3. 逐一對照時間表找出每個滑條
     regions = []
     for s, e, k in holds_meta:
+        # 先找排定的鍵；如果你用了另一顆（例如第一個滑條用錯鍵，之後就一路相反），改看另一顆
         r = find_hold(t, depth[:, k], s, e, lat, beat, rest_k[k], k)
+        if r is None:
+            r = find_hold(t, depth[:, 1 - k], s, e, lat, beat, rest_k[1 - k], 1 - k)
         if r is not None:
             regions.append(r)
     regions.sort(key=lambda r: r.i0)

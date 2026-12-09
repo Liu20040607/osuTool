@@ -141,7 +141,7 @@ def record(bpm: float, seconds: float, out: Path, rate: float = 2000.0,
               f"交替打 1/4 stream {seconds:.0f} 秒。")
         if holds > 0:
             print(f"連打結束後是滑條測試（{holds} 個）：再聽 4 個預備拍，"
-                  f"之後聽到「高音」就按下並按住、「低音」就放開，{k0.name}/{k1.name} 輪流，"
+                  f"之後聽到「高音」就按下並按住、「低音」就放開。第一個滑條用 {k0.name}，之後和 {k1.name} 輪流，"
                   "像打滑條一樣自然地按住就好。")
         _countdown(sdk, keys, mm)
     except BaseException:

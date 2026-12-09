@@ -194,3 +194,17 @@ def test_recommendation_does_not_break_sliders_when_in_range_option_exists():
     assert "安全範圍" in head
     sim = head.split("模擬：")[1].split("\n")[0]
     assert "滑條斷 0" in sim
+
+
+def test_holds_found_when_user_starts_on_other_key():
+    rec = make_mock(220, 8, seed=12, holds=12, hold_wobble=0.2)
+    meta = [tuple(h) for h in rec.meta["holds"]]
+    base = hold_stats(rec.t, rec.depth_mm(), meta, BEAT)
+    swapped = rec.raw.copy()
+    m = rec.t > rec.meta["stream"][1] + 0.1
+    swapped[m] = swapped[m][:, ::-1]
+    rec.raw = swapped
+    hs = hold_stats(rec.t, rec.depth_mm(), meta, BEAT)
+    assert len(hs.regions) == 12 and hs.slips == 0
+    lo = lambda h: release_bounds(h, np.full(20, 1.0)).lo  # noqa: E731
+    assert abs(lo(hs) - lo(base)) < 0.05
