@@ -93,3 +93,28 @@ def test_mid_recording_dropout_warns():
     chk = signal_check(rec)
     assert chk.dead_until is None and chk.n_dead > 0
     assert any("中途" in w for w in chk.warnings())
+
+
+def test_mid_dropout_is_excluded_from_window():
+    rec = make_mock(220, 14, seed=9)
+    beat0 = rec.meta["beat0"]
+    m = (rec.t > beat0 + 9.0) & (rec.t < beat0 + 9.6)
+    rec.raw[m] = 0
+    grid = SettingGrid(np.array([0.4, 0.8]), np.array([0.1, 0.2]), np.array([0.1, 0.2]))
+    report = analyze(rec, Setting(0.8, 0.2, 0.2, False), grid=grid, top=2)
+    w0 = float(report.split("分析區間 ")[1].split("s")[0])
+    w1 = float(report.split(" ~ ")[1].split("s")[0])
+    assert w1 < beat0 + 9.0 or w0 > beat0 + 9.6
+    off = float(report.split("假設 CRT關：吻合 ")[1].split("%")[0])
+    assert off > 90
+
+
+def test_one_key_without_digital_skips_validation():
+    from osutool.analysis import signal_check
+    rec = make_mock(220, 8, seed=10, keys="Z,X")
+    rec.digital[:, 1] = False
+    chk = signal_check(rec)
+    assert chk.no_digital == ["X"]
+    grid = SettingGrid(np.array([0.4, 0.8]), np.array([0.1, 0.2]), np.array([0.1, 0.2]))
+    report = analyze(rec, Setting(0.8, 0.2, 0.2, False), grid=grid, top=2)
+    assert "模型驗證" not in report.split("注意")[0] and "沒有記錄到 X" in report

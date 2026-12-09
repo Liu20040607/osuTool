@@ -1,7 +1,9 @@
-"""按鍵名稱 → USB HID 鍵碼（給 Wooting SDK）與 Windows Virtual-Key 碼（給 GetAsyncKeyState）。
+"""按鍵名稱 → USB HID 鍵碼（給 Wooting SDK）、掃描碼與 Windows Virtual-Key 碼（給 GetAsyncKeyState）。
 
-字母、數字、空白、Shift/Ctrl/Alt 與 Tab/CapsLock 和鍵盤配置無關。
-標點符號的 Virtual-Key 碼以美式（US）配置為準，其他配置可能對不上實際按鍵狀態。
+按鍵名稱指的是**美式（US）配置下的實體位置**：SDK 用 HID 鍵碼讀取，HID 鍵碼是實體位置。
+例如 `Z` 是左下角、Shift 右邊那顆鍵，在德文 QWERTZ 配置上它印的是 Y。
+讀實際按鍵狀態時，Windows 版會用掃描碼換算成目前輸入法配置下的 Virtual-Key，
+讓類比深度和實際按鍵狀態看的是同一顆實體鍵（見 wooting.physical_vk）。
 """
 
 from __future__ import annotations
@@ -13,7 +15,8 @@ from dataclasses import dataclass
 class Key:
     name: str
     hid: int
-    vk: int
+    vk: int  # 美式配置下的 Virtual-Key
+    sc: int = 0  # PC/AT set-1 掃描碼（0＝不需要依配置換算）
 
 
 _TABLE: dict[str, tuple[int, int]] = {}
@@ -23,6 +26,17 @@ for _i, _c in enumerate("ABCDEFGHIJKLMNOPQRSTUVWXYZ"):
 for _i, _c in enumerate("123456789"):
     _TABLE[_c] = (0x1E + _i, ord(_c))
 _TABLE["0"] = (0x27, ord("0"))
+
+# 會因輸入法配置而改變字元的鍵：記錄掃描碼，執行時換算成目前配置的 Virtual-Key
+_SCANCODE = {
+    **{c: 0x10 + i for i, c in enumerate("QWERTYUIOP")},
+    **{c: 0x1E + i for i, c in enumerate("ASDFGHJKL")},
+    **{c: 0x2C + i for i, c in enumerate("ZXCVBNM")},
+    **{c: 0x02 + i for i, c in enumerate("123456789")},
+    "0": 0x0B, "MINUS": 0x0C, "EQUAL": 0x0D, "LBRACKET": 0x1A, "RBRACKET": 0x1B,
+    "SEMICOLON": 0x27, "QUOTE": 0x28, "GRAVE": 0x29, "BACKSLASH": 0x2B,
+    "COMMA": 0x33, "PERIOD": 0x34, "SLASH": 0x35,
+}
 
 _TABLE.update({
     "SPACE": (0x2C, 0x20),
@@ -57,10 +71,8 @@ _ALIASES = {
 
 DEFAULT_KEYS = ("V", "B")
 
-# probe 掃描「目前壓著哪些鍵」時用的清單（字母、數字、常用標點）
-SCAN_NAMES = tuple(n for n in _TABLE if len(n) == 1) + (
-    "SPACE", "COMMA", "PERIOD", "SLASH", "SEMICOLON", "QUOTE", "LBRACKET", "RBRACKET",
-    "LSHIFT", "LCTRL")
+# probe 掃描「目前壓著哪些鍵」時用的清單：所有 --keys 接受的鍵
+SCAN_NAMES = tuple(_TABLE)
 
 
 def key(name: str) -> Key:
@@ -70,7 +82,7 @@ def key(name: str) -> Key:
         raise ValueError(f"不認得的按鍵「{name.strip()}」。可用：A~Z、0~9、"
                          + "、".join(k for k in _TABLE if len(k) > 1))
     hid, vk = _TABLE[n]
-    return Key(n, hid, vk)
+    return Key(n, hid, vk, _SCANCODE.get(n, 0))
 
 
 def parse_keys(s: str | list[str] | tuple[str, ...]) -> tuple[Key, Key]:

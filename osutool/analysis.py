@@ -220,7 +220,7 @@ class SignalCheck:
     live: int  # 類比深度正常的實際按下次數
     dead_until: float | None  # 開頭一段 SDK 沒資料時，第一個正常按下的時間
     all_dead: bool  # 有實際按鍵，但類比深度從頭到尾都沒資料
-    no_digital: bool  # 有類比深度，但沒有記錄到實際按鍵狀態
+    no_digital: list[str]  # 有類比深度、但沒有記錄到實際按鍵狀態的鍵
     sdk_errors: int
     sdk_last_error: str | None
 
@@ -242,13 +242,13 @@ class SignalCheck:
                              if self.dead_until is not None else 0)
         if mid > 0:
             w.append(f"⚠ 錄製中途有 {mid} 下實際按鍵讀不到深度（SDK 短暫斷線），"
-                     "模型驗證的吻合度可能偏低。")
+                     "分析時只使用最長一段資料完整的部分。")
         if self.sdk_errors:
             w.append(f"⚠ 錄製中 SDK 回傳 {self.sdk_errors} 次錯誤碼"
                      f"（{self.sdk_last_error or '未知'}），連線可能不穩。")
         if self.no_digital:
-            w.append(f"注意：沒有記錄到 {'/'.join(self.keys)} 的實際按鍵狀態（標點符號鍵在非美式配置下"
-                     "可能對不上），會跳過模型驗證。")
+            w.append(f"注意：沒有記錄到 {'/'.join(self.no_digital)} 的實際按鍵狀態"
+                     "（可能是 Wootility 改過按鍵配置），會跳過模型驗證。")
         return w
 
 
@@ -259,9 +259,10 @@ def signal_check(rec: Recording, win: float = 0.015, thresh: float = 0.01) -> Si
     """
     t = rec.t
     dead, live_t = [], []
-    has_dig = rec.digital is not None and bool(rec.digital.any())
+    dig_ok = [rec.digital is not None and bool(rec.digital[:, k].any()) for k in range(2)]
+    has_dig = any(dig_ok)
     for k in range(2):
-        if not has_dig:
+        if not dig_ok[k]:
             dead.append(np.array([]))
             continue
         dk = rec.digital[:, k]
@@ -283,10 +284,22 @@ def signal_check(rec: Recording, win: float = 0.015, thresh: float = 0.01) -> Si
         first_live = float(live[0])
         if any(len(d) and d[0] < first_live for d in dead):
             dead_until = first_live
-    analog_active = bool(np.any(rec.raw > thresh))
-    return SignalCheck(rec.key_names, dead, int(len(live)), dead_until, all_dead,
-                       analog_active and not has_dig,
+    missing = [rec.key_names[k] for k in range(2)
+               if not dig_ok[k] and bool(np.any(rec.raw[:, k] > thresh))]
+    return SignalCheck(rec.key_names, dead, int(len(live)), dead_until, all_dead, missing,
                        int(rec.meta.get("sdk_errors") or 0), rec.meta.get("sdk_last_error"))
+
+
+def live_window(chk: SignalCheck, w0: float, w1: float, pad: float = 0.5):
+    """分析區間內如果有 SDK 沒資料的按鍵，切開後取最長一段完整的區間。"""
+    d = np.sort(np.concatenate(chk.dead)) if chk.n_dead else np.array([])
+    d = d[(d > w0 - pad) & (d < w1 + pad)]
+    if not len(d):
+        return w0, w1
+    starts = np.concatenate([[w0], d + pad])
+    ends = np.concatenate([d - pad, [w1]])
+    j = int(np.argmax(ends - starts))
+    return float(starts[j]), float(ends[j])
 
 
 def active_window(rec: Recording, ref_v, ref_b):
@@ -327,7 +340,7 @@ def analyze(rec: Recording, current: Setting | None, crt_mode: str = "auto",
         p("  注意：SDK 數值更新偏慢，觸發時間精度會下降。")
 
     # 參考事件（決定分析區間）：優先用實際按鍵狀態
-    has_dig = rec.digital is not None and rec.digital.any()
+    has_dig = rec.digital is not None and all(rec.digital[:, k].any() for k in range(2))
     if has_dig:
         ref = [t[np.flatnonzero(~rec.digital[:-1, k] & rec.digital[1:, k]) + 1] for k in range(2)]
     else:
@@ -339,9 +352,10 @@ def analyze(rec: Recording, current: Setting | None, crt_mode: str = "auto",
         raise SystemExit("\n".join(chk.warnings()))
     if chk.dead_until is not None:
         w0 = max(w0, chk.dead_until + 1.0)
-        if w1 - w0 < 3.0:
-            raise SystemExit("\n".join(chk.warnings())
-                             + "\n扣掉 SDK 沒資料的部分後，可分析的時間不到 3 秒，請重新錄製。")
+    w0, w1 = live_window(chk, w0, w1)
+    if w1 - w0 < 3.0:
+        raise SystemExit("\n".join(chk.warnings())
+                         + "\n扣掉 SDK 沒資料的部分後，可分析的時間不到 3 秒，請重新錄製。")
     for line in chk.warnings():
         p(line)
     p(f"分析區間 {w0:.1f}s ~ {w1:.1f}s（{w1 - w0:.1f} 秒，預期約 {(w1 - w0) / T:.0f} 下）\n")

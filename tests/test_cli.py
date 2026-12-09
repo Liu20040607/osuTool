@@ -40,3 +40,27 @@ def test_resolve_ignores_invalid_config(capsys):
 def test_bad_keys_argument_exits(tmp_path, monkeypatch):
     with pytest.raises(SystemExit):
         run(["mock", "--out", "m.npz", "--keys", "z"], tmp_path, monkeypatch)
+
+
+def test_config_accepts_list_current_and_shows_effective(tmp_path, monkeypatch, capsys):
+    (tmp_path / "osutool.json").write_text(
+        '﻿{"keys": "z,x", "current": [0.5, 0.1, 0.1]}', encoding="utf-8")
+    run(["config"], tmp_path, monkeypatch)
+    out = capsys.readouterr().out
+    assert "Z/X" in out and "0.5,0.1,0.1" in out
+
+
+def test_broken_config_is_not_overwritten(tmp_path, monkeypatch):
+    (tmp_path / "osutool.json").write_text("{broken", encoding="utf-8")
+    with pytest.raises(SystemExit):
+        run(["config", "--keys", "z,x"], tmp_path, monkeypatch)
+    assert (tmp_path / "osutool.json").read_text(encoding="utf-8") == "{broken"
+    run(["config", "--reset", "--keys", "z,x"], tmp_path, monkeypatch)
+    assert json.loads((tmp_path / "osutool.json").read_text(encoding="utf-8")) == {"keys": ["Z", "X"]}
+
+
+def test_resolve_rejects_nonpositive_mm(capsys):
+    import argparse
+    ns = argparse.Namespace(keys=None, current=None, crt=None, mm_per_unit=None)
+    cli.resolve(ns, {"mm_per_unit": 0, "current": {"a": 1}})
+    assert ns.mm_per_unit is None and ns.current.actuation == 0.8

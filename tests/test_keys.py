@@ -27,3 +27,19 @@ def test_rejects_bad_input(bad):
 def test_scan_names_are_valid_and_unique():
     hids = [key(n).hid for n in SCAN_NAMES]
     assert len(hids) == len(set(hids))
+
+
+def test_scancodes_for_layout_dependent_keys():
+    assert key("Z").sc == 0x2C and key("Q").sc == 0x10 and key("A").sc == 0x1E
+    assert key("1").sc == 0x02 and key("0").sc == 0x0B and key("COMMA").sc == 0x33
+    assert key("SPACE").sc == 0 and key("LSHIFT").sc == 0
+
+
+def test_scan_names_cover_every_key():
+    for n in ("TAB", "LALT", "MINUS", "GRAVE", "RSHIFT"):
+        assert n in SCAN_NAMES
+
+
+def test_physical_vk_falls_back_off_windows():
+    from osutool.wooting import physical_vk
+    assert physical_vk(key("Z")) == 0x5A

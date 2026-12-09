@@ -79,7 +79,7 @@ def test_warmup_times_out_with_hint():
     sdk = Wooting(lib=lib)
     with pytest.raises(SDKError, match="NoDevices"):
         sdk.warmup([0x1D], clock=c, sleep=c.sleep, timeout=5.0, reinit_every=2.0)
-    assert lib.inits >= 3
+    assert lib.inits == 2  # 2 秒重新初始化一次，下一次要等到 6 秒（間隔加倍）
 
 
 def test_fatal_init_error_raises():
@@ -129,3 +129,47 @@ def test_wait_for_presses_hints_wrong_key():
                           sleep=c.sleep, out=out.append, timeout=10, hint_after=8)
     assert not ok
     assert "--keys" in "".join(out)
+
+
+class SlowLib(FakeLib):
+    """每次初始化後要 delay 秒才有資料（模擬 SDK 接上鍵盤比較慢）。"""
+
+    def __init__(self, clock, delay):
+        super().__init__(clock, ready_after=0)
+        self.delay, self.t_init = delay, clock()
+
+    def _init(self):
+        self.t_init = self.clock()
+        return super()._init()
+
+    def _read(self, hid):
+        return NO_DEVICES if self.clock() - self.t_init < self.delay else 0.0
+
+
+@pytest.mark.parametrize("delay", [3.5, 5.0, 7.0])
+def test_warmup_survives_slow_sdk(delay):
+    c = Clock()
+    lib = SlowLib(c, delay)
+    sdk = Wooting(lib=lib)
+    waited = sdk.warmup([0x1D], clock=c, sleep=c.sleep)
+    assert waited < 20
+    assert lib.inits <= 3  # 間隔加倍，不會一直重啟
+
+
+def test_warmup_does_not_time_out_while_confirming():
+    c = Clock()
+    sdk = Wooting(lib=FakeLib(c, ready_after=9.85))
+    waited = sdk.warmup([0x1D], clock=c, sleep=c.sleep, timeout=10.0)
+    assert 10.0 < waited < 10.3
+
+
+def test_dead_hint_still_shown_after_idle_hint():
+    c = Clock()
+    z, x = parse_keys("Z,X")
+    sdk = Wooting(lib=FakeLib(c, ready_after=0))
+    out = []
+    ok = wait_for_presses(sdk.read, (z, x), key_down=lambda vk: c.t > 9, clock=c,
+                          sleep=c.sleep, out=out.append, timeout=20, hint_after=8)
+    text = "".join(out)
+    assert not ok
+    assert "--keys 指定你的按鍵" in text and "SDK 讀到的深度一直是 0" in text

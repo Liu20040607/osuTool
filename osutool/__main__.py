@@ -15,12 +15,23 @@ CONFIG_PATH = Path("osutool.json")
 DEFAULT_CURRENT = "0.8,0.2,0.2"
 
 
-def parse_setting(s: str) -> Setting:
+def parse_setting(s) -> Setting:
+    msg = "格式：觸發點,RT按下,RT放開，例如 0.8,0.2,0.2"
+    parts = s.split(",") if isinstance(s, str) else s if isinstance(s, (list, tuple)) else None
     try:
-        a, p, r = (float(x) for x in s.split(","))
-    except ValueError:
-        raise argparse.ArgumentTypeError("格式：觸發點,RT按下,RT放開，例如 0.8,0.2,0.2")
+        a, p, r = (float(x) for x in parts)
+    except (ValueError, TypeError):
+        raise argparse.ArgumentTypeError(msg)
+    if min(a, p, r) <= 0:
+        raise argparse.ArgumentTypeError(msg + "（數值要大於 0）")
     return Setting(a, p, r, False)
+
+
+def positive_float(v) -> float:
+    x = float(v)
+    if not x > 0:
+        raise ValueError("要大於 0")
+    return x
 
 
 def keys_arg(s: str) -> tuple[str, str]:
@@ -36,15 +47,18 @@ def crt_arg(v: str) -> str:
     return v
 
 
-def load_config(path: Path = CONFIG_PATH) -> dict:
+def load_config(path: Path = CONFIG_PATH) -> dict | None:
+    """讀設定檔。不存在回傳 {}；檔案壞掉回傳 None（並印出警告）。"""
     if not path.exists():
         return {}
     try:
-        cfg = json.loads(path.read_text(encoding="utf-8"))
+        cfg = json.loads(path.read_text(encoding="utf-8-sig"))
+        if not isinstance(cfg, dict):
+            raise ValueError("內容不是 JSON 物件")
     except (OSError, ValueError) as e:
         print(f"警告：讀不到設定檔 {path}（{e}），先用預設值。")
-        return {}
-    return cfg if isinstance(cfg, dict) else {}
+        return None
+    return cfg
 
 
 def resolve(args, cfg: dict):
@@ -59,18 +73,20 @@ def resolve(args, cfg: dict):
             try:
                 setattr(args, attr, conv(val))
                 return
-            except (ValueError, TypeError, argparse.ArgumentTypeError) as e:
+            except (ValueError, TypeError, AttributeError, argparse.ArgumentTypeError) as e:
                 print(f"警告：設定檔的 {attr}={val!r} 無效（{e}），改用預設值。")
         setattr(args, attr, conv(default) if default is not None else None)
 
     pick("keys", lambda v: keys_arg(",".join(v) if isinstance(v, list) else v), ",".join(DEFAULT_KEYS))
     pick("current", parse_setting, DEFAULT_CURRENT)
     pick("crt", crt_arg, "auto")
-    pick("mm_per_unit", float, None)
+    pick("mm_per_unit", positive_float, None)
 
 
 def config_cmd(args, path: Path = CONFIG_PATH):
     cfg = {} if args.reset else load_config(path)
+    if cfg is None:
+        raise SystemExit(f"{path} 的內容有誤，沒有修改它。請手動修正，或用 config --reset 重新建立。")
     if args.keys is not None:
         cfg["keys"] = list(args.keys)
     if args.current is not None:
@@ -85,11 +101,14 @@ def config_cmd(args, path: Path = CONFIG_PATH):
     if changed:
         path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
         print(f"已儲存到 {path.resolve()}")
+    eff = argparse.Namespace(keys=None, current=None, crt=None, mm_per_unit=None)
+    resolve(eff, cfg)
+    c = eff.current
     print("目前的設定（命令列參數會優先於這裡的值）：")
-    print(f"  按鍵        {'/'.join(cfg.get('keys', DEFAULT_KEYS))}")
-    print(f"  目前設定    {cfg.get('current', DEFAULT_CURRENT)}（觸發點,RT按下,RT放開）")
-    print(f"  CRT         {cfg.get('crt', 'auto')}")
-    print(f"  mm 換算     {cfg.get('mm_per_unit', '預設 4.0')}")
+    print(f"  按鍵        {'/'.join(eff.keys)}")
+    print(f"  目前設定    {c.actuation:g},{c.rt_press:g},{c.rt_release:g}（觸發點,RT按下,RT放開）")
+    print(f"  CRT         {eff.crt}")
+    print(f"  mm 換算     {eff.mm_per_unit or '預設 4.0'}")
 
 
 def main(argv=None):
@@ -113,14 +132,14 @@ def _main(argv=None):
     sp = sub.add_parser("probe", help="檢查 SDK 與鍵盤，顯示即時深度")
     sp.add_argument("--seconds", type=float, default=10)
     add_keys_arg(sp)
-    sp.add_argument("--mm-per-unit", type=float, default=None)
+    sp.add_argument("--mm-per-unit", type=positive_float, default=None)
 
     def add_analyze_args(x):
         x.add_argument("--current", type=parse_setting, default=None,
                        help="目前的設定：觸發點,RT按下,RT放開（預設 0.8,0.2,0.2）")
         x.add_argument("--crt", choices=["auto", "off", "on"], default=None,
                        help="目前是否開 Continuous RT（auto＝用實際按鍵比對自動判斷）")
-        x.add_argument("--mm-per-unit", type=float, default=None,
+        x.add_argument("--mm-per-unit", type=positive_float, default=None,
                        help="SDK 數值 1.0 對應幾 mm（預設 4.0）")
         x.add_argument("--step", type=float, default=0.1, help="搜尋的參數間距 mm")
         x.add_argument("--top", type=int, default=10)
@@ -153,7 +172,7 @@ def _main(argv=None):
     sc.add_argument("--keys", type=keys_arg, default=None, help="例如 Z,X")
     sc.add_argument("--current", type=parse_setting, default=None, help="例如 0.6,0.15,0.15")
     sc.add_argument("--crt", choices=["auto", "off", "on"], default=None)
-    sc.add_argument("--mm-per-unit", type=float, default=None)
+    sc.add_argument("--mm-per-unit", type=positive_float, default=None)
     sc.add_argument("--reset", action="store_true", help="清除所有已儲存的設定")
 
     args = ap.parse_args(argv)
@@ -166,7 +185,7 @@ def _main(argv=None):
         config_cmd(args)
         return
 
-    resolve(args, load_config())
+    resolve(args, load_config() or {})
 
     if args.cmd == "probe":
         from .recorder import probe

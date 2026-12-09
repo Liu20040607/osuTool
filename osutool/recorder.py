@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import dataclasses
 import gc
 import tempfile
 import time
@@ -15,7 +16,8 @@ import numpy as np
 from . import DEFAULT_MM_PER_UNIT
 from .keys import DEFAULT_KEYS, SCAN_NAMES, Key, key, parse_keys
 from .recording import Recording
-from .wooting import Wooting, async_key_state, require_windows, result_name, wait_for_presses
+from .wooting import (Wooting, async_key_state, physical_vk, require_windows, result_name,
+                      wait_for_presses)
 
 SR = 44100
 
@@ -59,6 +61,21 @@ def metronome_wav(bpm: float, lead_beats: int, seconds: float, ticks: bool) -> t
     return path, start
 
 
+def _drain_console():
+    """清掉等待／錄製時打進終端機的按鍵，避免結束後被當成指令執行。"""
+    try:
+        import msvcrt
+    except ImportError:
+        return
+    while msvcrt.kbhit():
+        msvcrt.getwch()
+
+
+def _physical(keys) -> tuple[Key, Key]:
+    """依目前輸入法配置換算每顆鍵的 Virtual-Key，讓實際按鍵狀態對應同一顆實體鍵。"""
+    return tuple(dataclasses.replace(k, vk=physical_vk(k)) for k in parse_keys(keys))
+
+
 def _bar(mm: float, width: int = 12) -> str:
     return "█" * int(min(max(mm, 0.0), 4.0) / 4.0 * width)
 
@@ -78,6 +95,7 @@ def connect(keys: tuple[Key, Key], verbose: bool = False) -> Wooting:
     except BaseException:
         print()
         sdk.close()
+        _drain_console()
         raise
     print(f"\r  SDK 已就緒（等了 {waited:.1f} 秒）" + " " * 30)
     return sdk
@@ -98,10 +116,9 @@ def record(bpm: float, seconds: float, out: Path, rate: float = 2000.0,
            lead_beats: int = 8, ticks: bool = True, keys=DEFAULT_KEYS,
            mm_per_unit: float | None = None) -> Recording:
     require_windows()
-    import msvcrt
     import winsound
 
-    keys = parse_keys(keys)
+    keys = _physical(keys)
     mm = mm_per_unit or DEFAULT_MM_PER_UNIT
     k0, k1 = keys
     sdk = connect(keys)
@@ -117,6 +134,7 @@ def record(bpm: float, seconds: float, out: Path, rate: float = 2000.0,
     except BaseException:
         winmm.timeEndPeriod(1)
         sdk.close()
+        _drain_console()
         raise
 
     wav, beat0 = metronome_wav(bpm, lead_beats, seconds, ticks)
@@ -160,8 +178,7 @@ def record(bpm: float, seconds: float, out: Path, rate: float = 2000.0,
         winsound.PlaySound(None, 0)
         errors, last_error = sdk.errors, sdk.last_error
         sdk.close()
-        while msvcrt.kbhit():  # 清掉錄製時打進終端機的按鍵
-            msvcrt.getwch()
+        _drain_console()
 
     rec = Recording(
         t_arr[:n], raw[:n], dig[:n],
@@ -182,15 +199,22 @@ def record(bpm: float, seconds: float, out: Path, rate: float = 2000.0,
 def probe(seconds: float = 10.0, keys=DEFAULT_KEYS, mm_per_unit: float | None = None):
     """檢查 SDK、顯示即時深度、量測 SDK 實際更新頻率，並顯示目前壓著哪些鍵。"""
     require_windows()
-    keys = parse_keys(keys)
-    mm = mm_per_unit or DEFAULT_MM_PER_UNIT
+    keys = _physical(keys)
+    try:
+        _probe(seconds, keys, mm_per_unit or DEFAULT_MM_PER_UNIT)
+    finally:
+        _drain_console()
+
+
+def _probe(seconds: float, keys: tuple[Key, Key], mm: float):
     k0, k1 = keys
     sdk = connect(keys, verbose=True)
     key_down = async_key_state()
     scan = [key(n) for n in SCAN_NAMES]
     print(f"接下來 {seconds:.0f} 秒，請隨意按 {k0.name} 和 {k1.name}"
           "（可試著慢慢壓到你覺得的觸發點）。")
-    print("「壓著」那欄會列出 SDK 偵測到正在壓下的所有鍵，可以用來確認你的按鍵名稱。\n")
+    print("「壓著」那欄會列出 SDK 偵測到正在壓下的鍵（美式配置的實體位置名稱），"
+          "可以用來確認 --keys 要填什麼。\n")
     sdk.errors = 0
     t0 = time.perf_counter()
     last = (None, None)
@@ -198,36 +222,46 @@ def probe(seconds: float = 10.0, keys=DEFAULT_KEYS, mm_per_unit: float | None = 
     samples = 0
     last_print = 0.0
     peak = [0.0, 0.0]
-    dead = [0, 0]  # 實際有按下但類比是 0 的次數
-    while (el := time.perf_counter() - t0) < seconds:
-        a, b = sdk.read(k0.hid), sdk.read(k1.hid)
-        samples += 1
-        if (a, b) != last:
-            changes += 1
-            last = (a, b)
-        peak = [max(peak[0], a), max(peak[1], b)]
-        if el - last_print > 0.05:
-            last_print = el
-            da, db = key_down(k0.vk), key_down(k1.vk)
-            dead[0] += da and a == 0
-            dead[1] += db and b == 0
-            held = [k.name for k in scan if sdk.read(k.hid) > 0.05][:6]
-            warn = "  ⚠ 有按鍵但深度是 0" if (da and a == 0) or (db and b == 0) else ""
-            print(f"\r {k0.name}: {a * mm:4.2f}mm {'■' if da else '□'}   "
-                  f"{k1.name}: {b * mm:4.2f}mm {'■' if db else '□'}   "
-                  f"壓著: {' '.join(held) or '—':<20}{warn:<16}", end="", flush=True)
-    errors = sdk.errors
-    sdk.close()
+    down_ticks = [0, 0]  # 實際按鍵按下的畫面更新次數
+    dead_ticks = [0, 0]  # 其中類比深度是 0 的次數
+    try:
+        while (el := time.perf_counter() - t0) < seconds:
+            a, b = sdk.read(k0.hid), sdk.read(k1.hid)
+            samples += 1
+            if (a, b) != last:
+                changes += 1
+                last = (a, b)
+            peak = [max(peak[0], a), max(peak[1], b)]
+            if el - last_print > 0.05:
+                last_print = el
+                da, db = key_down(k0.vk), key_down(k1.vk)
+                for j, (d, v) in enumerate(((da, a), (db, b))):
+                    down_ticks[j] += d
+                    dead_ticks[j] += d and v == 0
+                held = [k.name for k in scan if sdk.read(k.hid) > 0.05][:6]
+                warn = "  ⚠ 有按鍵但深度是 0" if (da and a == 0) or (db and b == 0) else ""
+                print(f"\r {k0.name}: {a * mm:4.2f}mm {'■' if da else '□'}   "
+                      f"{k1.name}: {b * mm:4.2f}mm {'■' if db else '□'}   "
+                      f"壓著: {' '.join(held) or '—':<20}{warn:<16}", end="", flush=True)
+    finally:
+        errors, last_error = sdk.errors, sdk.last_error
+        sdk.close()
     print("\n")
     print(f"讀取次數 {samples / seconds:.0f} 次/秒，數值變化 {changes / seconds:.0f} 次/秒")
     print(f"最大值 {k0.name}={peak[0]:.3f}  {k1.name}={peak[1]:.3f}（壓到底應接近 1.0）")
     if errors:
-        print(f"⚠ 讀取時收到 {errors} 次錯誤碼（{result_name(sdk.last_error)}），"
+        print(f"⚠ 讀取時收到 {errors} 次錯誤碼（{result_name(last_error)}），"
               "連線可能不穩，可以換 USB 孔或重新插拔。")
-    if any(dead):
-        print("⚠ 鍵盤有送出按鍵，但 SDK 讀到的深度是 0：SDK 沒有拿到這把鍵盤的類比資料，"
-              "請重新插拔或重開 Wootility 後再試。")
-    elif max(peak) == 0:
+    for k, dn, dd, pk in zip(keys, down_ticks, dead_ticks, peak):
+        dead_s = dd * 0.05
+        if dead_s <= 0.3 or dd <= 0.2 * dn:
+            continue
+        if pk > 0:
+            print(f"⚠ {k.name} 有約 {dead_s:.1f} 秒實際有按下、深度卻是 0（SDK 可能剛開始時還沒資料）。")
+        else:
+            print(f"⚠ 鍵盤有送出 {k.name}，但 SDK 讀到的深度一直是 0：可能是 SDK 沒拿到類比資料"
+                  "（重新插拔或重開 Wootility），或 Wootility 改過按鍵配置（看「壓著」那欄，用 --keys 指定）。")
+    if max(peak) == 0:
         print(f"⚠ 完全沒讀到 {k0.name}/{k1.name} 的深度。確認有按這兩顆鍵，"
               "或用 --keys 指定（看「壓著」那欄顯示的名稱）。")
     elif peak[0] < 0.9 and peak[1] < 0.9:

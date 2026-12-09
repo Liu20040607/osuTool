@@ -143,17 +143,20 @@ class Wooting:
         """原始回傳值（負數是錯誤碼）。"""
         return self._read(hid_code)
 
-    def warmup(self, hids: Sequence[int], timeout: float = 10.0, reinit_every: float = 3.0,
+    def warmup(self, hids: Sequence[int], timeout: float = 20.0, reinit_every: float = 4.0,
                stable: float = 0.3, status: Callable[[float, str], None] | None = None,
                clock: Callable[[], float] = time.perf_counter,
                sleep: Callable[[float], None] = time.sleep) -> float:
         """等 SDK 連上鍵盤：每顆鍵連續 `stable` 秒都沒有錯誤碼才算就緒。
 
-        一直收到錯誤碼時，每 `reinit_every` 秒重新初始化一次 SDK；超過 `timeout` 秒就放棄。
+        一直收到錯誤碼時重新初始化 SDK：第一次在 `reinit_every` 秒後，之後間隔加倍
+        （4、8、16 秒…），避免 SDK 本來就需要比較久才接上時被一直重啟。
+        超過 `timeout` 秒仍然讀不到才放棄；已經讀到資料、正在確認穩定時不會中途放棄。
         回傳等了幾秒。
         """
         t0 = clock()
         last_init = t0
+        gap = reinit_every
         ok_since = None
         last_status = -1.0
         err = self.last_error
@@ -165,9 +168,10 @@ class Wooting:
             if bad:
                 ok_since = None
                 err = int(bad[0])
-                if now - last_init >= reinit_every:
+                if now - last_init >= gap:
                     self.reinitialise()
                     last_init = clock()
+                    gap *= 2
             elif ok_since is None:
                 ok_since = now
             elif now - ok_since >= stable:
@@ -175,7 +179,7 @@ class Wooting:
             if status and el - last_status >= 0.1:
                 last_status = el
                 status(el, "等待鍵盤資料" if err is None else result_name(err))
-            if el >= timeout:
+            if el >= timeout and ok_since is None:
                 raise SDKError(
                     f"等了 {timeout:.0f} 秒，SDK 仍然讀不到鍵盤（{result_name(err)}，"
                     f"重新初始化 {self.init_count - 1} 次）。\n" + SDK_HINTS)
@@ -207,7 +211,7 @@ def wait_for_presses(read: Callable[[int], float], keys: Sequence[Key],
         out(f"\r  請按一下 {k.name}（壓到底再放開）…" + " " * 30)
         pressed = False
         dead_digital = 0.0  # 實際有按下但類比是 0 的累積時間
-        hinted = False
+        hinted_dead = hinted_idle = False
         start = last = clock()
         last_draw = -1.0
         while True:
@@ -226,15 +230,18 @@ def wait_for_presses(read: Callable[[int], float], keys: Sequence[Key],
                 last_draw = now
                 bar = "█" * int(min(mm, 4.0) / 4.0 * 20)
                 out(f"\r  請按一下 {k.name}（壓到底再放開）  {mm:4.2f}mm |{bar:<20}|")
-            if not hinted and (dead_digital > 0.3 or now - start > hint_after):
-                hinted = True
-                if dead_digital > 0.3:
-                    out(f"\n  ⚠ 鍵盤有送出 {k.name} 的按鍵，但 SDK 讀到的深度一直是 0：\n"
-                        "    SDK 還沒拿到這把鍵盤的類比資料。請保持按壓幾次；如果一直這樣，\n"
-                        "    按 Ctrl+C 結束後重新插拔鍵盤或重開 Wootility 再試。\n")
-                else:
-                    out(f"\n  （還沒偵測到 {k.name} 被壓下。確認按的是 {k.name}，"
-                        "或用 --keys 指定你的按鍵；Ctrl+C 可結束）\n")
+            if not hinted_dead and (dead_digital > 0.3
+                                    or (dead_digital > 0 and now - start > hint_after)):
+                hinted_dead = True
+                out(f"\n  ⚠ 鍵盤有送出 {k.name} 的按鍵，但 SDK 讀到的深度一直是 0。可能是：\n"
+                    "    1. SDK 還沒拿到這把鍵盤的類比資料：多按幾次；一直這樣的話按 Ctrl+C，\n"
+                    "       重新插拔鍵盤或重開 Wootility 再試\n"
+                    "    2. 你壓的實體鍵和 SDK 讀的位置不同（Wootility 改過按鍵配置）：\n"
+                    "       用 probe 看「壓著」那欄，再用 --keys 指定\n")
+            elif not hinted_idle and not hinted_dead and now - start > hint_after:
+                hinted_idle = True
+                out(f"\n  （還沒偵測到 {k.name} 被壓下。確認按的是 {k.name}，"
+                    "或用 --keys 指定你的按鍵；Ctrl+C 可結束）\n")
             if timeout is not None and now - t0 > timeout:
                 out("\n")
                 return False
@@ -245,6 +252,17 @@ def wait_for_presses(read: Callable[[int], float], keys: Sequence[Key],
 def require_windows():
     if sys.platform != "win32":
         raise SystemExit("這個指令只能在 Windows 上執行（需要 Wooting SDK）。")
+
+
+def physical_vk(k: Key) -> int:
+    """把實體位置換成目前輸入法配置下的 Virtual-Key（Windows）。換不出來就用美式配置的值。"""
+    if not k.sc or sys.platform != "win32":
+        return k.vk
+    try:
+        vk = ctypes.windll.user32.MapVirtualKeyW(k.sc, 3)  # MAPVK_VSC_TO_VK_EX
+    except (AttributeError, OSError):
+        return k.vk
+    return int(vk) or k.vk
 
 
 def async_key_state():
