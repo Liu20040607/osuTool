@@ -111,13 +111,35 @@ python -m osutool record --bpm 240 --seconds 20
 python -m osutool record --bpm 220 --current 0.6,0.15,0.15
 ```
 
-### 3. 重新分析舊的錄製檔
+### 3. 疊加在 osu! 畫面上，邊玩邊看
+
+```powershell
+python -m osutool overlay --current 0.6,0.15,0.15 --crt on
+```
+
+在螢幕右側疊加一個小視窗（永遠置頂、**滑鼠點擊會穿透**，不影響遊戲），用你目前的 Wootility 設定即時模擬：
+
+| 顯示 | 意思 |
+|---|---|
+| 深度條 | 綠色＝目前是按下狀態，灰色＝放開 |
+| 白線 | 觸發點 |
+| 藍線 | 按住中：手指要抬到這條線以上才會放開 |
+| 綠虛線 | 放開中：要壓到這條線才會再觸發 |
+| 閃黃色「抬 0.18 / 需 0.20」 | 抬了但沒抬到 RT 放開的量就又壓下去：**連打時這一下會漏** |
+
+- osu! 要設成**無邊框（Borderless）**或**視窗**模式，獨佔全螢幕會把疊加視窗蓋掉。
+- 結束：切回終端機按 Ctrl+C，或加 `--minutes 10` 自動結束。結束時會印出統計，並建議 RT 放開要不要調小。
+- 位置與大小：`--pos 20,200`、`--scale 1.5`。
+- 即時模式無法自動判斷 RT 不中斷，有開的話請加 `--crt on`（或用 `config --crt on` 記住）。
+- 只讀 Wooting SDK，不讀寫 osu! 的任何資料。
+
+### 4. 重新分析舊的錄製檔
 
 ```powershell
 python -m osutool analyze recordings\20261021_203000_220bpm.npz --save-report report.txt
 ```
 
-### 4. 套用並確認
+### 5. 套用並確認
 
 把推薦的設定填進 Wootility，再錄一次。新的錄製檔會用新設定做模型驗證，確認改善是否實際發生。
 
@@ -200,7 +222,8 @@ python -m osutool analyze recordings\20261021_203000_220bpm.npz --save-report re
 工具不讀寫 osu! 的任何資料，只透過 Wooting 官方 SDK 讀取鍵盤，而且是在節拍器練習環境中使用，不需要開遊戲。
 
 **可以分析真實譜面嗎？**
-目前不行。節拍器練習只測「純 stream」能力，和實際譜面（讀譜、跳躍）不完全一樣。
+`record` 的報告是用節拍器（連打＋滑條）測的。實際譜面可以用 `overlay` 邊玩邊看哪幾下抬不夠，結束時有統計；
+但 overlay 不知道譜面內容，按住滑條時的小晃動也可能被算成「抬了沒放開」，請以連打段落的感受為主。
 
 **可以用其他按鍵嗎？**
 可以。用 `--keys Z,X` 指定，或用 `python -m osutool config --keys Z,X` 記住。
@@ -238,10 +261,12 @@ python -m venv .venv && .venv/bin/pip install numpy pytest
 
 ```
 osutool/
-├── __main__.py   命令列入口（config / probe / record / analyze / mock）
+├── __main__.py   命令列入口（config / probe / record / overlay / analyze / mock）
 ├── keys.py       按鍵名稱 → HID / Virtual-Key 對照
 ├── wooting.py    Wooting Analog SDK 包裝（ctypes）、連線等待、按鍵確認
-├── recorder.py   節拍器與錄製（Windows）
+├── recorder.py   節拍器、錄製、probe、overlay 入口（Windows）
+├── live.py       即時 RT 模型（和離線模擬逐筆一致）、「抬了沒放開」偵測
+├── overlay.py    疊加視窗（tkinter，置頂、點擊穿透）
 ├── recording.py  錄製檔格式
 ├── rt_model.py   Rapid Trigger 模擬（一次模擬多組設定）
 ├── analysis.py   評分、手指動作分析、報告

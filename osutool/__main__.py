@@ -41,6 +41,14 @@ def keys_arg(s: str) -> tuple[str, str]:
         raise argparse.ArgumentTypeError(str(e))
 
 
+def pos_arg(s: str) -> tuple[int, int]:
+    try:
+        x, y = (int(v) for v in s.split(","))
+    except ValueError:
+        raise argparse.ArgumentTypeError("格式：x,y，例如 20,200")
+    return x, y
+
+
 def crt_arg(v: str) -> str:
     if v not in ("auto", "off", "on"):
         raise ValueError("要是 auto / off / on")
@@ -174,6 +182,17 @@ def _main(argv=None):
     sm.add_argument("--peak", type=float, default=1.9, help="連打每下壓到的深度 mm")
     add_keys_arg(sm)
 
+    so = sub.add_parser("overlay", help="疊加在 osu! 畫面上，邊玩邊看即時深度與 RT 狀態")
+    add_keys_arg(so)
+    so.add_argument("--current", type=parse_setting, default=None,
+                    help="你在 Wootility 的設定：觸發點,RT按下,RT放開")
+    so.add_argument("--crt", choices=["auto", "off", "on"], default=None,
+                    help="Wootility 是否開 RT 不中斷（即時模式不能自動判斷，auto 視為關）")
+    so.add_argument("--mm-per-unit", type=positive_float, default=None)
+    so.add_argument("--pos", type=pos_arg, default=None, help="視窗位置 x,y（預設螢幕右側）")
+    so.add_argument("--scale", type=positive_float, default=1.0, help="大小倍率")
+    so.add_argument("--minutes", type=positive_float, default=None, help="幾分鐘後自動結束")
+
     sc = sub.add_parser("config", help="記住按鍵與目前設定，之後不用每次輸入")
     sc.add_argument("--keys", type=keys_arg, default=None, help="例如 Z,X")
     sc.add_argument("--current", type=parse_setting, default=None, help="例如 0.6,0.15,0.15")
@@ -196,6 +215,16 @@ def _main(argv=None):
     if args.cmd == "probe":
         from .recorder import probe
         probe(args.seconds, args.keys, args.mm_per_unit)
+        return
+
+    if args.cmd == "overlay":
+        from .recorder import overlay
+        if args.crt == "auto":
+            print("提醒：即時模式無法自動判斷 RT 不中斷，先當作「關」；有開的話請加 --crt on"
+                  "（或 config --crt on）。")
+        c = args.current
+        overlay(args.keys, Setting(c.actuation, c.rt_press, c.rt_release, args.crt == "on"),
+                args.mm_per_unit, args.pos, args.scale, args.minutes)
         return
 
     if args.cmd == "mock":

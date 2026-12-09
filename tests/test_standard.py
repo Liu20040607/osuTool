@@ -1,5 +1,4 @@
 import numpy as np
-import pytest
 
 from osutool.analysis import analyze
 from osutool.mock import make_mock

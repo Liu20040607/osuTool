@@ -17,6 +17,7 @@ from . import DEFAULT_MM_PER_UNIT
 from .keys import DEFAULT_KEYS, SCAN_NAMES, Key, key, parse_keys
 from .recording import Recording
 from .session import Plan, plan_session
+from .standard import fmt_setting
 from .wooting import (Wooting, async_key_state, physical_vk, require_windows, result_name,
                       wait_for_presses)
 
@@ -279,3 +280,25 @@ def _probe(seconds: float, keys: tuple[Key, Key], mm: float):
               "或用 --keys 指定（看「壓著」那欄顯示的名稱）。")
     elif peak[0] < 0.9 and peak[1] < 0.9:
         print("提醒：壓到底沒有接近 1.0，換算成 mm 的比例可能需要用 --mm-per-unit 調整。")
+
+
+def overlay(keys=DEFAULT_KEYS, setting=None, mm_per_unit: float | None = None,
+            pos=None, scale: float = 1.0, minutes: float | None = None):
+    """在 osu! 畫面上疊加即時深度與 RT 狀態，結束時印出統計。"""
+    require_windows()
+    from .overlay import run_overlay
+    keys = _physical(keys)
+    mm = mm_per_unit or DEFAULT_MM_PER_UNIT
+    sdk = connect(keys)
+    try:
+        print(f"\n用 {fmt_setting(setting)} 即時模擬。")
+        print("把 osu! 設成「無邊框」或「視窗」模式（獨佔全螢幕會蓋住疊加視窗），照平常一樣玩。")
+        print("疊加視窗不會擋滑鼠。要結束時切回這個終端機視窗按 Ctrl+C"
+              + (f"，或 {minutes:g} 分鐘後自動結束。" if minutes else "。"))
+        print("  白線：觸發點　藍線：要抬到這裡才會放開　綠虛線：要壓到這裡才會再觸發")
+        print("  閃黃色「抬 x / 需 y」：抬了但沒放開，連打時這下會漏\n")
+        lines = run_overlay(sdk, keys, setting, mm, pos, scale, minutes)
+    finally:
+        sdk.close()
+        _drain_console()
+    print("\n".join(lines))
