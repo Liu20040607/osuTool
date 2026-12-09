@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from .recording import KEYS, Recording
+from .recording import Recording
 from .rt_model import Setting, SettingGrid, simulate
 
 # 每 1% 的漏打/多打，視為增加多少 ms 的間隔抖動（評分用）
@@ -151,8 +151,8 @@ def validate(t, depth, digital, setting: Setting, w0, w1, tol=0.015) -> Validati
         inw = lambda x: x[(x >= w0) & (x < w1)]  # noqa: E731
         real_all.append(inw(real))
         sim_all.append(inw(sim))
-        # 從實際狀態反推韌體的觸發點 / RT 量
-        for r in rise:
+        # 從實際狀態反推韌體的觸發點 / RT 量（只看分析區間內，避開 SDK 沒資料的部分）
+        for r in rise[(t[rise] >= w0) & (t[rise] < w1)]:
             prev = fall[fall < r]
             lo = int(prev[-1]) if len(prev) else 0
             mn = d[lo:r + 1].min()
@@ -160,7 +160,7 @@ def validate(t, depth, digital, setting: Setting, w0, w1, tol=0.015) -> Validati
                 meas_a.append(d[r])
             else:
                 meas_p.append(d[r] - mn)
-        for f in fall:
+        for f in fall[(t[fall] >= w0) & (t[fall] < w1)]:
             prev = rise[rise < f]
             if not len(prev):
                 continue
@@ -211,6 +211,84 @@ def neighbor_mean(score: np.ndarray, shape) -> np.ndarray:
     return (acc / np.maximum(cnt, 1)).ravel()
 
 
+# ---------- 訊號檢查（SDK 有沒有真的讀到深度） ----------
+
+@dataclass
+class SignalCheck:
+    keys: list[str]
+    dead: list[np.ndarray]  # 每鍵：實際有按下、但類比深度幾乎是 0 的時間
+    live: int  # 類比深度正常的實際按下次數
+    dead_until: float | None  # 開頭一段 SDK 沒資料時，第一個正常按下的時間
+    all_dead: bool  # 有實際按鍵，但類比深度從頭到尾都沒資料
+    no_digital: bool  # 有類比深度，但沒有記錄到實際按鍵狀態
+    sdk_errors: int
+    sdk_last_error: str | None
+
+    @property
+    def n_dead(self) -> int:
+        return int(sum(len(d) for d in self.dead))
+
+    def warnings(self) -> list[str]:
+        w = []
+        if self.all_dead:
+            w.append("⚠ 鍵盤有送出按鍵，但 SDK 讀到的深度從頭到尾都是 0：SDK 沒有拿到這把鍵盤的類比資料。"
+                     "請先用 probe 確認數值會動，再重新錄製。")
+            return w
+        if self.dead_until is not None:
+            lead = sum(int(np.sum(d < self.dead_until)) for d in self.dead)
+            w.append(f"⚠ 開頭 {self.dead_until:.1f} 秒 SDK 沒有回傳深度（這段有 {lead} 下實際按鍵，"
+                     "深度卻是 0），分析時會跳過這段。")
+        mid = self.n_dead - (sum(int(np.sum(d < self.dead_until)) for d in self.dead)
+                             if self.dead_until is not None else 0)
+        if mid > 0:
+            w.append(f"⚠ 錄製中途有 {mid} 下實際按鍵讀不到深度（SDK 短暫斷線），"
+                     "模型驗證的吻合度可能偏低。")
+        if self.sdk_errors:
+            w.append(f"⚠ 錄製中 SDK 回傳 {self.sdk_errors} 次錯誤碼"
+                     f"（{self.sdk_last_error or '未知'}），連線可能不穩。")
+        if self.no_digital:
+            w.append(f"注意：沒有記錄到 {'/'.join(self.keys)} 的實際按鍵狀態（標點符號鍵在非美式配置下"
+                     "可能對不上），會跳過模型驗證。")
+        return w
+
+
+def signal_check(rec: Recording, win: float = 0.015, thresh: float = 0.01) -> SignalCheck:
+    """找出「實際按鍵有按下，但 SDK 深度幾乎是 0」的地方。
+
+    每次實際按下前後 win 秒內，原始深度最大值低於 thresh（0~1），就視為 SDK 沒有資料。
+    """
+    t = rec.t
+    dead, live_t = [], []
+    has_dig = rec.digital is not None and bool(rec.digital.any())
+    for k in range(2):
+        if not has_dig:
+            dead.append(np.array([]))
+            continue
+        dk = rec.digital[:, k]
+        rise = np.flatnonzero(~dk[:-1] & dk[1:]) + 1
+        if dk[0]:
+            rise = np.concatenate([[0], rise])
+        lo = np.searchsorted(t, t[rise] - win, side="left")
+        hi = np.searchsorted(t, t[rise] + win, side="right")
+        # 每段的最大值：用累積最大值不行（非單調），逐段取
+        mx = np.array([rec.raw[a:max(b, a + 1), k].max() for a, b in zip(lo, hi)])
+        is_dead = mx < thresh if len(mx) else np.zeros(0, bool)
+        dead.append(t[rise][is_dead])
+        live_t.append(t[rise][~is_dead])
+    live = np.sort(np.concatenate(live_t)) if live_t else np.array([])
+    n_dead = sum(len(d) for d in dead)
+    all_dead = has_dig and n_dead > 0 and len(live) == 0
+    dead_until = None
+    if n_dead and len(live):
+        first_live = float(live[0])
+        if any(len(d) and d[0] < first_live for d in dead):
+            dead_until = first_live
+    analog_active = bool(np.any(rec.raw > thresh))
+    return SignalCheck(rec.key_names, dead, int(len(live)), dead_until, all_dead,
+                       analog_active and not has_dig,
+                       int(rec.meta.get("sdk_errors") or 0), rec.meta.get("sdk_last_error"))
+
+
 def active_window(rec: Recording, ref_v, ref_b):
     beat0 = rec.meta.get("beat0", 0.0)
     allp = np.sort(np.concatenate([ref_v, ref_b]))
@@ -235,6 +313,7 @@ def analyze(rec: Recording, current: Setting | None, crt_mode: str = "auto",
     depth = rec.depth_mm(mm_per_unit)
     T = 60 / rec.bpm / 4
     beat0 = rec.meta.get("beat0", 0.0)
+    names = rec.key_names
     out: list[str] = []
     p = out.append
     validated_crt = None  # 模型驗證時判定的 CRT 狀態
@@ -242,7 +321,7 @@ def analyze(rec: Recording, current: Setting | None, crt_mode: str = "auto",
     dur = t[-1] - t[0]
     changes = np.sum(np.any(np.diff(rec.raw, axis=0) != 0, axis=1))
     p(f"=== osu! stream 參數分析 ===")
-    p(f"BPM {rec.bpm:g}（1/4 理想間隔 {T * 1000:.1f}ms）  來源: {rec.meta.get('source')}  "
+    p(f"按鍵 {names[0]} / {names[1]}  BPM {rec.bpm:g}（1/4 理想間隔 {T * 1000:.1f}ms）  來源: {rec.meta.get('source')}  "
       f"取樣 {len(t) / dur:.0f} Hz  數值變化 {changes / dur:.0f} 次/秒")
     if changes / dur < 400:
         p("  注意：SDK 數值更新偏慢，觸發時間精度會下降。")
@@ -255,6 +334,16 @@ def analyze(rec: Recording, current: Setting | None, crt_mode: str = "auto",
         ref = simulate(t, depth[:, 0], [current or Setting(0.8, 0.2, 0.2, False)])
         ref += simulate(t, depth[:, 1], [current or Setting(0.8, 0.2, 0.2, False)])
     w0, w1 = active_window(rec, *ref)
+    chk = signal_check(rec)
+    if chk.all_dead:
+        raise SystemExit("\n".join(chk.warnings()))
+    if chk.dead_until is not None:
+        w0 = max(w0, chk.dead_until + 1.0)
+        if w1 - w0 < 3.0:
+            raise SystemExit("\n".join(chk.warnings())
+                             + "\n扣掉 SDK 沒資料的部分後，可分析的時間不到 3 秒，請重新錄製。")
+    for line in chk.warnings():
+        p(line)
     p(f"分析區間 {w0:.1f}s ~ {w1:.1f}s（{w1 - w0:.1f} 秒，預期約 {(w1 - w0) / T:.0f} 下）\n")
 
     # 驗證模型
@@ -276,7 +365,8 @@ def analyze(rec: Recording, current: Setting | None, crt_mode: str = "auto",
         if best_v.match_pct < 90:
             p("  ⚠ 吻合度低於 90%，模擬結果不太可靠。可能是 mm 換算比例不對（試 --mm-per-unit），"
               "或 Wootility 的設定和 --current 不一致。")
-        elif abs(best_v.measured_actuation - current.actuation) > 0.15:
+        elif (best_v.measured_actuation > 0.05
+              and abs(best_v.measured_actuation - current.actuation) > 0.15):
             ratio = current.actuation / best_v.measured_actuation
             p(f"  ⚠ 實測觸發深度和設定差很多，mm 換算比例可能要改成約 "
               f"--mm-per-unit {rec.meta.get('mm_per_unit', 4.0) * ratio:.2f}")
@@ -288,7 +378,7 @@ def analyze(rec: Recording, current: Setting | None, crt_mode: str = "auto",
     p("【你的手指動作】")
     stats = [stroke_stats(t, depth[:, k], w0, w1) for k in range(2)]
     for k, s in enumerate(stats):
-        p(f"  {KEYS[k]} 鍵  壓到最深 {fmt_range(s.bottom)}")
+        p(f"  {names[k]} 鍵  壓到最深 {fmt_range(s.bottom)}")
         p(f"        抬起高度 {fmt_range(s.top)}")
         p(f"        每次抬起量 {fmt_range(s.lift)}")
     p("")
@@ -345,8 +435,8 @@ def analyze(rec: Recording, current: Setting | None, crt_mode: str = "auto",
                 break
         p("\n【你目前的設定】")
         p(row(current, cur_m, rank) + ("" if rank else "  （不在搜尋範圍內）"))
-        p(f"        每鍵漏打 V {cur_m.per_key_misses[0]} / B {cur_m.per_key_misses[1]}，"
-          f"多打 V {cur_m.per_key_extras[0]} / B {cur_m.per_key_extras[1]}，"
+        p(f"        每鍵漏打 {names[0]} {cur_m.per_key_misses[0]} / {names[1]} {cur_m.per_key_misses[1]}，"
+          f"多打 {names[0]} {cur_m.per_key_extras[0]} / {names[1]} {cur_m.per_key_extras[1]}，"
           f"同鍵連打 {cur_m.alt_breaks} 次，平均偏移 {cur_m.offset_ms:+.1f}ms（含音訊延遲）")
 
     # 疲勞

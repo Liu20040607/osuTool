@@ -33,3 +33,63 @@ def test_analyze_mock_end_to_end():
     off = float(report.split("假設 CRT關：吻合 ")[1].split("%")[0])
     on = float(report.split("假設 CRT開：吻合 ")[1].split("%")[0])
     assert off > on and off > 90
+
+
+def test_custom_keys_are_labelled_in_report():
+    rec = make_mock(220, 8, seed=3, keys="Z,X")
+    assert rec.key_names == ["Z", "X"]
+    grid = SettingGrid(np.array([0.4, 0.8]), np.array([0.1, 0.2]), np.array([0.1, 0.2]))
+    report = analyze(rec, Setting(0.8, 0.2, 0.2, False), grid=grid, top=2)
+    assert "Z 鍵" in report and "X 鍵" in report
+    assert "每鍵漏打 Z" in report
+    assert "V 鍵" not in report
+
+
+def test_old_recordings_default_to_v_b(tmp_path):
+    rec = make_mock(220, 6, seed=4)
+    del rec.meta["keys"]
+    rec.save(tmp_path / "old.npz")
+    from osutool.recording import Recording
+    assert Recording.load(tmp_path / "old.npz").key_names == ["V", "B"]
+
+
+def test_signal_check_clean_recording():
+    from osutool.analysis import signal_check
+    chk = signal_check(make_mock(220, 8, seed=5))
+    assert chk.n_dead == 0 and chk.dead_until is None and not chk.all_dead
+    assert chk.warnings() == []
+
+
+def test_dead_start_is_detected_and_skipped():
+    from osutool.analysis import signal_check
+    rec = make_mock(220, 12, seed=6, dead_start=3.0)
+    beat0 = rec.meta["beat0"]
+    chk = signal_check(rec)
+    assert chk.dead_until is not None
+    assert beat0 + 2.8 < chk.dead_until < beat0 + 3.3
+    assert chk.n_dead > 30
+    grid = SettingGrid(np.array([0.4, 0.8]), np.array([0.1, 0.2]), np.array([0.1, 0.2]))
+    report = analyze(rec, Setting(0.8, 0.2, 0.2, False), grid=grid, top=2)
+    assert "SDK 沒有回傳深度" in report
+    w0 = float(report.split("分析區間 ")[1].split("s")[0])
+    assert w0 >= chk.dead_until + 1.0 - 0.05
+    off = float(report.split("假設 CRT關：吻合 ")[1].split("%")[0])
+    assert off > 90  # 跳過沒資料的部分後，模型驗證仍然正常
+
+
+def test_all_dead_recording_stops_with_message():
+    import pytest
+    rec = make_mock(220, 6, seed=7)
+    rec.raw[:] = 0
+    with pytest.raises(SystemExit, match="從頭到尾都是 0"):
+        analyze(rec, Setting(0.8, 0.2, 0.2, False))
+
+
+def test_mid_recording_dropout_warns():
+    from osutool.analysis import signal_check
+    rec = make_mock(220, 10, seed=8)
+    m = (rec.t > 7.0) & (rec.t < 7.5)
+    rec.raw[m] = 0
+    chk = signal_check(rec)
+    assert chk.dead_until is None and chk.n_dead > 0
+    assert any("中途" in w for w in chk.warnings())

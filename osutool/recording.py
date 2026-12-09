@@ -8,8 +8,9 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from . import DEFAULT_MM_PER_UNIT
+from .keys import DEFAULT_KEYS
 
-KEYS = ("V", "B")
+KEYS = DEFAULT_KEYS  # 舊版相容：錄製檔沒有記錄按鍵時的預設值
 
 
 @dataclass
@@ -22,6 +23,12 @@ class Recording:
     @property
     def bpm(self) -> float:
         return float(self.meta["bpm"])
+
+    @property
+    def key_names(self) -> list[str]:
+        """這份錄製檔的兩顆鍵（舊檔案沒有記錄時為 V/B）。"""
+        ks = self.meta.get("keys") or list(KEYS)
+        return [str(k) for k in ks][:2] if len(ks) >= 2 else list(KEYS)
 
     def depth_mm(self, mm_per_unit: float | None = None) -> np.ndarray:
         scale = mm_per_unit or self.meta.get("mm_per_unit", DEFAULT_MM_PER_UNIT)

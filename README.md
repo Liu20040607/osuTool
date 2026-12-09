@@ -10,14 +10,14 @@
 - 你的手指每下壓多深、抬多高，後段有沒有因為疲勞抬不起來
 - 問題主要出在**設定**還是**手法**
 
-> 適用：Windows + Wooting 類比鍵盤（以 80HE 開發），osu! stable，預設用 **V / B** 兩顆鍵。
+> 適用：Windows + Wooting 類比鍵盤（以 80HE 開發），osu! stable。預設用 **V / B** 兩顆鍵，可以用 `--keys` 或 `config` 改成你自己的按鍵（例如 Z / X）。
 > 工具只讀取鍵盤資料，不會讀寫 osu! 的記憶體，也不會修改 Wootility 的設定。
 
 ---
 
 ## 運作原理
 
-**節拍器** → **錄製**（V/B 深度 + 實際按鍵，約 2000 Hz）→ **模擬約兩千組設定** → **報告與推薦設定**
+**連接 SDK** → **按鍵確認** → **節拍器** → **錄製**（兩顆鍵的深度 + 實際按鍵，約 2000 Hz）→ **模擬約兩千組設定** → **報告與推薦設定**
 
 1. **錄一次就夠**：Wooting 有官方的 Analog SDK，可以讀到每顆鍵目前壓下幾 mm。工具一邊播節拍器，一邊記錄你兩顆鍵的深度曲線。
 2. **離線模擬**：拿同一條深度曲線，套用不同的觸發點和 RT 數值，算出「如果當時用這組設定，鍵會在哪些時間點觸發」。不用一直進 Wootility 改設定重打。
@@ -56,16 +56,29 @@
 
 ## 使用方式
 
+### 0. 設定你的按鍵（只要做一次）
+
+```powershell
+python -m osutool config --keys Z,X --current 0.6,0.15,0.15
+```
+
+設定會存在目前資料夾的 `osutool.json`，之後 `probe` / `record` / `analyze` 都會自動使用；
+命令列上的參數（例如 `--keys`）會優先於設定檔。只輸入 `python -m osutool config` 可以查看目前的設定，`--reset` 清除。
+
+按鍵名稱：`A`~`Z`、`0`~`9`、`SPACE`、`LSHIFT`、`LCTRL`、`COMMA`、`PERIOD`、`SLASH`、`SEMICOLON`、`QUOTE`、`LBRACKET`、`RBRACKET` 等。
+不確定名稱的話，跑一次 `probe`，「壓著」那欄會顯示 SDK 偵測到的按鍵名稱。
+
 ### 1. 檢查鍵盤
 
 ```powershell
 python -m osutool probe
 ```
 
-會即時顯示 V / B 的深度。請確認：
+會先等 SDK 連上鍵盤（畫面顯示「連接鍵盤中…」，通常 1～2 秒），接著即時顯示兩顆鍵的深度。請確認：
 
 - 壓到底時數值接近 **1.0**（約 4.0mm）
 - 方塊 `■` 亮起的位置大約是你設定的觸發點
+- 出現「⚠ 有按鍵但深度是 0」代表 SDK 沒拿到類比資料，見下方常見問題
 
 ### 2. 錄製並分析
 
@@ -74,9 +87,13 @@ python -m osutool record --bpm 220 --seconds 20
 python -m osutool record --bpm 240 --seconds 20
 ```
 
-1. 等 3 秒後節拍器開始，先聽 **8 個預備拍**
-2. 用 V / B 交替跟著節拍打 **1/4 stream**，大聲的是每拍，小聲的是 1/4 位置
-3. 錄完會自動分析並顯示報告，錄製檔存在 `recordings/`
+1. 等 SDK 連上鍵盤後，畫面會請你**依序按一下兩顆鍵**（壓到底再放開），確認 SDK 真的讀得到深度。
+   這一步是為了避免 SDK 剛啟動時前幾秒讀不到資料、錄到一段空白
+2. 倒數 3 秒（會顯示即時深度）後節拍器開始，先聽 **8 個預備拍**
+3. 用你的兩顆鍵交替跟著節拍打 **1/4 stream**，大聲的是每拍，小聲的是 1/4 位置
+4. 錄完會自動分析並顯示報告，錄製檔存在 `recordings/`
+
+如果錄製時 SDK 還是有一段沒有資料（實際有按鍵、深度卻是 0），錄完和報告開頭都會提醒，分析時也會自動跳過那一段。
 
 如果你的 Wootility 設定不是預設的 0.8 / 0.2 / 0.2，請加上 `--current`：
 
@@ -154,6 +171,7 @@ python -m osutool analyze recordings\20261021_203000_220bpm.npz --save-report re
 | 參數 | 說明 |
 |---|---|
 | `--bpm` | 節拍器 BPM（`record` 必填） |
+| `--keys Z,X` | 打 stream 用的兩顆鍵，預設 V,B（逗號鍵請寫 `COMMA`） |
 | `--seconds` | 錄製秒數，預設 20 |
 | `--current 0.8,0.2,0.2` | 目前的觸發點、RT 按下、RT 放開 |
 | `--crt auto\|on\|off` | 目前是否開 CRT，預設自動判斷 |
@@ -174,7 +192,17 @@ python -m osutool analyze recordings\20261021_203000_220bpm.npz --save-report re
 目前不行。節拍器練習只測「純 stream」能力，和實際譜面（讀譜、跳躍）不完全一樣。
 
 **可以用其他按鍵嗎？**
-目前固定是 V / B。要改的話，修改 `osutool/wooting.py` 裡的 `HID` 和 `VK` 對照表。
+可以。用 `--keys Z,X` 指定，或用 `python -m osutool config --keys Z,X` 記住。
+標點符號鍵的「實際按鍵狀態」以美式配置為準；如果報告說沒有記錄到實際按鍵狀態，就只會跳過模型驗證，其他分析不受影響。
+
+**一開始幾秒偵測不到 SDK / 深度一直是 0？**
+Wooting SDK 剛初始化時，常常要一點時間才接上鍵盤。工具現在會：
+1. 等 SDK 不再回傳錯誤碼（最多 10 秒，期間每 3 秒自動重新初始化一次）
+2. 請你按一下每顆鍵，確認深度真的會動，才開始倒數
+3. 錄完檢查有沒有「實際有按鍵、深度卻是 0」的部分，並在分析時跳過
+
+如果一直卡在「連接鍵盤中」或「深度一直是 0」：換 USB 孔或重新插拔鍵盤、打開 Wootility 確認鍵盤有被偵測到並更新韌體、
+關掉其他會讀類比資料的程式，或重新安裝 Wooting Analog SDK。
 
 **錄製檔是什麼？**
 `.npz` 檔，內容是兩顆鍵的深度與按鍵狀態時間序列，可以用 `analyze` 重複分析。
@@ -188,6 +216,7 @@ python -m osutool analyze recordings\20261021_203000_220bpm.npz --save-report re
 ```bash
 python -m venv .venv && .venv/bin/pip install numpy pytest
 .venv/bin/python -m osutool mock --bpm 220 --out mock.npz   # 產生模擬錄製檔
+.venv/bin/python -m osutool mock --keys Z,X --dead-start 3 --out dead.npz  # 模擬開頭 3 秒 SDK 沒資料
 .venv/bin/python -m osutool analyze mock.npz
 .venv/bin/python -m pytest tests
 ```
@@ -196,14 +225,15 @@ python -m venv .venv && .venv/bin/pip install numpy pytest
 
 ```
 osutool/
-├── __main__.py   命令列入口（probe / record / analyze / mock）
-├── wooting.py    Wooting Analog SDK 包裝（ctypes）
+├── __main__.py   命令列入口（config / probe / record / analyze / mock）
+├── keys.py       按鍵名稱 → HID / Virtual-Key 對照
+├── wooting.py    Wooting Analog SDK 包裝（ctypes）、連線等待、按鍵確認
 ├── recorder.py   節拍器與錄製（Windows）
 ├── recording.py  錄製檔格式
 ├── rt_model.py   Rapid Trigger 模擬（一次模擬多組設定）
 ├── analysis.py   評分、手指動作分析、報告
 └── mock.py       產生模擬錄製檔
-tests/            模型與分析的測試
+tests/            模型、分析、按鍵、SDK 連線（假的 DLL）與命令列的測試
 ```
 
 ## 已知限制

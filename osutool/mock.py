@@ -1,6 +1,6 @@
 """產生模擬的 stream 錄製檔，用來在沒有鍵盤的環境測試分析流程。
 
-模擬的手指：V/B 交替，每下按壓深度與抬起高度都有隨機變化，
+模擬的手指：兩顆鍵交替，每下按壓深度與抬起高度都有隨機變化，
 後段會疲勞（抬起高度變小），會讓 RT 放開靈敏度太大的設定開始漏打。
 """
 
@@ -11,7 +11,8 @@ from datetime import datetime
 import numpy as np
 
 from . import DEFAULT_MM_PER_UNIT
-from .recording import KEYS, Recording
+from .keys import DEFAULT_KEYS, names, parse_keys
+from .recording import Recording
 from .rt_model import Setting, simulate
 
 
@@ -40,7 +41,10 @@ def _key_curve(t, hits, rng, lift_mu, T):
 def make_mock(bpm: float = 220, seconds: float = 20, seed: int = 1,
               true_setting: Setting = Setting(0.8, 0.2, 0.2, False),
               jitter_ms: float = 6.0, latency_ms: float = 30.0,
-              fatigue: bool = True, fs: float = 1000.0) -> Recording:
+              fatigue: bool = True, fs: float = 1000.0, keys=DEFAULT_KEYS,
+              dead_start: float = 0.0) -> Recording:
+    """dead_start：前幾秒（從節拍器正式開始算）SDK 沒有回傳深度，用來模擬 SDK 剛啟動讀不到的情況。"""
+    keys = parse_keys(keys)
     rng = np.random.default_rng(seed)
     T = 60 / bpm / 4
     beat0 = 8 * 60 / bpm
@@ -74,8 +78,10 @@ def make_mock(bpm: float = 220, seconds: float = 20, seed: int = 1,
         # SDK 取樣：加雜訊、量化成 8-bit
         d = np.interp(t, fine, curve)
         raw[:, k] = np.clip(np.round(d / DEFAULT_MM_PER_UNIT * 255) / 255, 0, 1)
+    if dead_start > 0:
+        raw[t < beat0 + dead_start] = 0.0
 
     return Recording(t, raw, dig, dict(
-        bpm=bpm, beat0=beat0, seconds=seconds, keys=list(KEYS),
-        mm_per_unit=DEFAULT_MM_PER_UNIT, source="mock", seed=seed,
+        bpm=bpm, beat0=beat0, seconds=seconds, keys=names(keys),
+        mm_per_unit=DEFAULT_MM_PER_UNIT, source="mock", seed=seed, dead_start=dead_start,
         created=datetime.now().isoformat(timespec="seconds")))
