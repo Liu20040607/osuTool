@@ -41,7 +41,7 @@ def test_custom_keys_are_labelled_in_report():
     grid = SettingGrid(np.array([0.4, 0.8]), np.array([0.1, 0.2]), np.array([0.1, 0.2]))
     report = analyze(rec, Setting(0.8, 0.2, 0.2, False), grid=grid, top=2)
     assert "Z 鍵" in report and "X 鍵" in report
-    assert "每鍵漏打 Z" in report
+    assert "每鍵連打漏 Z" in report
     assert "V 鍵" not in report
 
 

@@ -122,7 +122,7 @@ def main(argv=None):
 
 
 def _main(argv=None):
-    ap = argparse.ArgumentParser(prog="osutool", description="osu! stream 參數分析（Wooting）")
+    ap = argparse.ArgumentParser(prog="osutool", description="osu! standard × Wooting 參數分析")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     def add_keys_arg(x):
@@ -152,6 +152,8 @@ def _main(argv=None):
     sr.add_argument("--no-ticks", action="store_true", help="不要 1/4 拍的小聲提示音")
     sr.add_argument("--out", type=Path, default=None)
     sr.add_argument("--no-analyze", action="store_true")
+    sr.add_argument("--holds", type=int, default=12,
+                    help="連打後的滑條按住測試數量（osu! standard 用，0＝不測）")
     add_keys_arg(sr)
     add_analyze_args(sr)
 
@@ -166,6 +168,10 @@ def _main(argv=None):
     sm.add_argument("--out", type=Path, required=True)
     sm.add_argument("--dead-start", type=float, default=0.0,
                     help="模擬開頭幾秒 SDK 讀不到深度")
+    sm.add_argument("--holds", type=int, default=12, help="滑條按住測試數量（0＝不測）")
+    sm.add_argument("--hold-wobble", type=float, default=0.15, help="按住時手指放鬆的量 mm")
+    sm.add_argument("--lift", type=float, default=0.9, help="連打每下抬起量 mm")
+    sm.add_argument("--peak", type=float, default=1.9, help="連打每下壓到的深度 mm")
     add_keys_arg(sm)
 
     sc = sub.add_parser("config", help="記住按鍵與目前設定，之後不用每次輸入")
@@ -195,7 +201,8 @@ def _main(argv=None):
     if args.cmd == "mock":
         from .mock import make_mock
         make_mock(args.bpm, args.seconds, args.seed, keys=args.keys,
-                  dead_start=args.dead_start).save(args.out)
+                  dead_start=args.dead_start, holds=args.holds, hold_wobble=args.hold_wobble,
+                  lift_mu=args.lift, peak_mu=args.peak).save(args.out)
         print(f"已產生 {args.out}（按鍵 {'/'.join(args.keys)}）")
         return
 
@@ -207,7 +214,7 @@ def _main(argv=None):
         out = args.out or Path("recordings") / f"{datetime.now():%Y%m%d_%H%M%S}_{int(args.bpm)}bpm.npz"
         out.parent.mkdir(parents=True, exist_ok=True)
         rec = record(args.bpm, args.seconds, out, args.rate, ticks=not args.no_ticks,
-                     keys=args.keys, mm_per_unit=args.mm_per_unit)
+                     keys=args.keys, mm_per_unit=args.mm_per_unit, holds=args.holds)
         if args.no_analyze:
             return
     else:

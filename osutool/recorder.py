@@ -16,6 +16,7 @@ import numpy as np
 from . import DEFAULT_MM_PER_UNIT
 from .keys import DEFAULT_KEYS, SCAN_NAMES, Key, key, parse_keys
 from .recording import Recording
+from .session import Plan, plan_session
 from .wooting import (Wooting, async_key_state, physical_vk, require_windows, result_name,
                       wait_for_presses)
 
@@ -28,37 +29,44 @@ def _click(freq: float, ms: float, vol: float) -> np.ndarray:
     return vol * np.sin(2 * np.pi * freq * t) * np.exp(-t * 60)
 
 
-def metronome_wav(bpm: float, lead_beats: int, seconds: float, ticks: bool) -> tuple[Path, float]:
-    """產生節拍器 wav。回傳 (檔案路徑, 第一個正式拍的時間)。"""
-    beat = 60.0 / bpm
-    start = lead_beats * beat
-    total = start + seconds + 0.5
-    buf = np.zeros(int(SR * total))
+def metronome_wav(plan: Plan, ticks: bool) -> Path:
+    """依時間表產生節拍器 wav。
+
+    預備拍：高音短嗶。連打：每拍大聲、1/4 位置小聲。
+    滑條：開始是清脆的高音（按下並按住），結束是低音（放開）。
+    """
+    beat = plan.beat
+    buf = np.zeros(int(SR * (plan.total + 0.5)))
 
     def put(at: float, wav: np.ndarray):
         i = int(at * SR)
         j = min(len(buf), i + len(wav))
         buf[i:j] += wav[: j - i]
 
-    for k in range(lead_beats):  # 預備拍
+    for k in range(plan.lead_beats):  # 預備拍
         put(k * beat, _click(1500, 40, 0.9))
     k = 0
-    while start + k * beat / 4 < start + seconds:
-        at = start + k * beat / 4
+    while plan.beat0 + k * beat / 4 < plan.stream_end:
+        at = plan.beat0 + k * beat / 4
         if k % 4 == 0:
             put(at, _click(1000, 30, 0.7))
         elif ticks:
             put(at, _click(2500, 8, 0.15))
         k += 1
+    for at in plan.hold_lead:
+        put(at, _click(1500, 40, 0.9))
+    for s, e, _ in plan.holds:
+        put(s, _click(2000, 60, 0.9))
+        put(e, _click(600, 40, 0.8))
 
     pcm = np.clip(buf, -1, 1)
-    path = Path(tempfile.gettempdir()) / f"osutool_metronome_{int(bpm)}.wav"
+    path = Path(tempfile.gettempdir()) / f"osutool_metronome_{int(plan.bpm)}.wav"
     with wave.open(str(path), "wb") as w:
         w.setnchannels(1)
         w.setsampwidth(2)
         w.setframerate(SR)
         w.writeframes((pcm * 32000).astype("<i2").tobytes())
-    return path, start
+    return path
 
 
 def _drain_console():
@@ -114,7 +122,7 @@ def _countdown(sdk: Wooting, keys, mm_per_unit: float, seconds: float = 3.0):
 
 def record(bpm: float, seconds: float, out: Path, rate: float = 2000.0,
            lead_beats: int = 8, ticks: bool = True, keys=DEFAULT_KEYS,
-           mm_per_unit: float | None = None) -> Recording:
+           mm_per_unit: float | None = None, holds: int = 12) -> Recording:
     require_windows()
     import winsound
 
@@ -130,6 +138,10 @@ def record(bpm: float, seconds: float, out: Path, rate: float = 2000.0,
         wait_for_presses(sdk.read, keys, key_down, mm)
         print(f"\nBPM {bpm:g}，先聽 {lead_beats} 個預備拍，接著用 {k0.name}/{k1.name} "
               f"交替打 1/4 stream {seconds:.0f} 秒。")
+        if holds > 0:
+            print(f"連打結束後是滑條測試（{holds} 個）：再聽 4 個預備拍，"
+                  f"之後聽到「高音」就按下並按住、「低音」就放開，{k0.name}/{k1.name} 輪流，"
+                  "像打滑條一樣自然地按住就好。")
         _countdown(sdk, keys, mm)
     except BaseException:
         winmm.timeEndPeriod(1)
@@ -137,8 +149,9 @@ def record(bpm: float, seconds: float, out: Path, rate: float = 2000.0,
         _drain_console()
         raise
 
-    wav, beat0 = metronome_wav(bpm, lead_beats, seconds, ticks)
-    total = beat0 + seconds
+    plan = plan_session(bpm, lead_beats, seconds, holds)
+    wav = metronome_wav(plan, ticks)
+    total = plan.total
     n_max = int(total * rate * 1.05) + 100
     t_arr = np.zeros(n_max)
     raw = np.zeros((n_max, 2), np.float32)
@@ -182,7 +195,7 @@ def record(bpm: float, seconds: float, out: Path, rate: float = 2000.0,
 
     rec = Recording(
         t_arr[:n], raw[:n], dig[:n],
-        dict(bpm=bpm, beat0=beat0, seconds=seconds, keys=[k0.name, k1.name],
+        dict(bpm=bpm, beat0=plan.beat0, seconds=seconds, keys=[k0.name, k1.name], **plan.meta(),
              mm_per_unit=mm, source="wooting", sample_rate_target=rate,
              sdk_errors=int(errors),
              sdk_last_error=result_name(last_error) if last_error is not None else None,

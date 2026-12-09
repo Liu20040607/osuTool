@@ -135,3 +135,33 @@ def _group(t, n, samples, cfgs) -> list[np.ndarray]:
 
 def simulate_one(t, depth, setting: Setting, top_deadzone: float = 0.1) -> np.ndarray:
     return simulate(t, depth, [setting], top_deadzone)[0]
+
+
+DEBOUNCE_S = 0.008  # 人手不可能在 8ms 內「放開再按下」同一顆鍵
+
+
+def debounce(presses: np.ndarray, releases: np.ndarray, gap: float = DEBOUNCE_S):
+    """合併觸發點附近因雜訊造成的連續觸發：同一顆鍵在 gap 秒內的再次按下視為同一下，
+    中間那次放開也一併移除。回傳 (presses, releases)。"""
+    if len(presses) < 2:
+        return presses, releases
+    keep = np.concatenate([[True], np.diff(presses) > gap])
+    if keep.all():
+        return presses, releases
+    dropped = presses[~keep]
+    rmask = np.ones(len(releases), bool)
+    if len(releases):
+        j = np.searchsorted(releases, dropped, side="right") - 1
+        prev_p = np.concatenate([[-np.inf], presses])[np.flatnonzero(~keep)]  # 被合併的前一下
+        ok = (j >= 0)
+        ok[ok] &= releases[j[ok]] > prev_p[ok]
+        rmask[j[ok]] = False
+    return presses[keep], releases[rmask]
+
+
+def simulate_events(t, depth, settings: list[Setting], top_deadzone: float = 0.1,
+                    gap: float = DEBOUNCE_S):
+    """模擬並去除雜訊造成的連續觸發。回傳 (按下列表, 放開列表)。"""
+    pr, rl = simulate(t, depth, settings, top_deadzone, releases=True)
+    out = [debounce(a, b, gap) for a, b in zip(pr, rl)]
+    return [o[0] for o in out], [o[1] for o in out]
